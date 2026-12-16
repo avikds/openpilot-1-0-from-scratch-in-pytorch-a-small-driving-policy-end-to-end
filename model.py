@@ -1180,3 +1180,367 @@ class TemporalBlock(nn.Module):
 
         return x
 
+# Step 6 - DrivingPolicy
+class DrivingPolicy(nn.Module):
+    """
+    End-to-end driving policy combining a frame encoder,
+    causal temporal transformer, and multiple prediction heads.
+
+    Inputs:
+        frames: (B, T, 1, 16, 32)
+        lookahead: (B, 2)
+        speed: (B, T)
+
+    Outputs:
+        plan_mu:      (B, T, n_plan, 6)
+        plan_log_b:   (B, T, n_plan, 6)
+        lane_mu:      (B, T, 2, 6)
+        lane_log_b:   (B, T, 2, 6)
+        lane_logit:   (B, T, 2)
+        action_mu:    (B, T, 2)
+        action_log_b: (B, T, 2)
+        recon:        (B, T, 1, 16, 32)
+        feat:         (B, T, dim)
+    """
+
+    def __init__(
+        self,
+        dim=32,
+        grid=(1, 1),
+        depth=4,
+        n_heads=8,
+        n_frames=10,
+        n_plan=33,
+    ):
+        super().__init__()
+
+        grid = tuple(grid)
+
+        if len(grid) != 2 or any(g <= 0 for g in grid):
+            raise ValueError("grid must contain two positive dimensions.")
+
+        if dim <= 0 or n_heads <= 0 or depth < 0:
+            raise ValueError("Invalid model configuration.")
+
+        if dim % n_heads != 0:
+            raise ValueError("dim must be divisible by n_heads.")
+
+        if n_frames <= 0 or n_plan <= 0:
+            raise ValueError("n_frames and n_plan must be positive.")
+
+        # Store model configuration.
+        self.dim = dim
+        self.n_frames = n_frames
+        self.n_plan = n_plan
+        self.per_frame = grid[0] * grid[1]
+
+        # 1. Visual frame encoder.
+        self.encoder = FrameEncoder(dim, grid)
+
+        # 2. Temporal and conditioning embeddings.
+        self.time_embed = nn.Parameter(
+            0.02 * torch.randn(n_frames, dim)
+        )
+
+        self.lookahead_embed = nn.Linear(2, dim)
+        self.speed_embed = nn.Linear(1, dim)
+
+        # 3. Causal temporal transformer blocks.
+        self.blocks = nn.ModuleList([
+            TemporalBlock(dim, n_heads)
+            for _ in range(depth)
+        ])
+
+        self.norm = nn.LayerNorm(dim)
+
+        # 4. Prediction heads.
+        self.plan_head = nn.Linear(
+            dim,
+            n_plan * 6 * 2,
+        )
+
+        self.lane_head = nn.Linear(
+            dim,
+            2 * 6 * 2 + 2,
+        )
+
+        self.action_head = nn.Sequential(
+            nn.Linear(dim, 64),
+            nn.GELU(),
+            nn.Linear(64, 4),
+        )
+
+        self.unvision = nn.Linear(
+            dim,
+            16 * 32,
+        )
+
+        # 5. Plan normalization buffers.
+        self.register_buffer(
+            "plan_mean",
+            torch.zeros(n_plan, 6),
+        )
+
+        self.register_buffer(
+            "plan_std",
+            torch.ones(n_plan, 6),
+        )
+
+        # 6. Default lane geometry.
+        self.register_buffer(
+            "lane_mean",
+            torch.tensor([
+                [1.85] * 6,
+                [-1.85] * 6,
+            ], dtype=torch.float32),
+        )
+
+    def set_plan_stats(self, plan):
+        """
+        Calculate and store plan-label normalization statistics.
+
+        All leading dimensions are flattened before calculating
+        statistics independently for each plan point and channel.
+
+        The standard deviation uses PyTorch's default sample
+        standard deviation (correction=1), matching the project's
+        label-statistics convention.
+
+        Args:
+            plan: Tensor of shape (..., n_plan, 6).
+        """
+
+        if plan.ndim < 2 or tuple(plan.shape[-2:]) != (
+            self.n_plan, 6
+        ):
+            raise ValueError(
+                f"plan must have trailing shape ({self.n_plan}, 6)."
+            )
+
+        if not plan.is_floating_point():
+            raise ValueError("plan must be a floating-point tensor.")
+
+        # Flatten all leading dimensions into one observation dimension.
+        # Shape: (number_of_observations, n_plan, 6).
+        flat_plan = plan.reshape(-1, self.n_plan, 6)
+
+        # Calculate the mean over all observations.
+        mean = flat_plan.mean(dim=0)
+
+        # Calculate sample standard deviation.
+        # IMPORTANT: Keep the default correction=1.
+        if flat_plan.shape[0] > 1:
+            std = flat_plan.std(dim=0)
+        else:
+            std = torch.zeros_like(mean)
+
+        # Prevent zero or excessively small standard deviations.
+        std = std.clamp_min(0.001)
+
+        # Update buffers without tracking gradients.
+        with torch.no_grad():
+            self.plan_mean.copy_(mean)
+            self.plan_std.copy_(std)
+
+    def forward(self, frames, lookahead, speed):
+        """
+        Process camera frames and generate per-frame driving predictions.
+
+        Args:
+            frames: (B, T, 1, 16, 32)
+            lookahead: (B, 2)
+            speed: (B, T)
+
+        Returns:
+            Dictionary containing plan, lane, action, reconstruction,
+            and temporal feature predictions.
+        """
+
+        # -----------------------------------------------------
+        # 1. Validate inputs.
+        # -----------------------------------------------------
+
+        if frames.ndim != 5:
+            raise ValueError(
+                "frames must have shape (B, T, 1, 16, 32)."
+            )
+
+        B, T, C, H, W = frames.shape
+
+        if T == 0 or T > self.n_frames:
+            raise ValueError(
+                f"T must be between 1 and {self.n_frames}."
+            )
+
+        if (C, H, W) != (1, 16, 32):
+            raise ValueError(
+                "Expected frames with shape (B, T, 1, 16, 32)."
+            )
+
+        if lookahead.shape != (B, 2):
+            raise ValueError("lookahead must have shape (B, 2).")
+
+        if speed.shape != (B, T):
+            raise ValueError("speed must have shape (B, T).")
+
+        # -----------------------------------------------------
+        # 2. Encode camera frames.
+        # -----------------------------------------------------
+
+        flat_frames = frames.reshape(
+            B * T,
+            C,
+            H,
+            W,
+        )
+
+        tok = self.encoder(flat_frames)
+
+        P = self.per_frame
+
+        tok = tok.reshape(
+            B,
+            T,
+            P,
+            self.dim,
+        )
+
+        # Preserve original frame tokens for reconstruction.
+        recon_tokens = tok
+
+        # -----------------------------------------------------
+        # 3. Add temporal and conditioning embeddings.
+        # -----------------------------------------------------
+
+        time_emb = self.time_embed[:T].view(
+            1, T, 1, self.dim
+        )
+
+        lookahead_emb = self.lookahead_embed(
+            lookahead
+        ).view(
+            B, 1, 1, self.dim
+        )
+
+        speed_emb = self.speed_embed(
+            (speed / 20.0).unsqueeze(-1)
+        ).unsqueeze(2)
+
+        x = (
+            tok
+            + time_emb
+            + lookahead_emb
+            + speed_emb
+        )
+
+        # -----------------------------------------------------
+        # 4. Apply causal temporal transformer.
+        # -----------------------------------------------------
+
+        x = x.reshape(
+            B,
+            T * P,
+            self.dim,
+        )
+
+        for block in self.blocks:
+            x = block(x, per_frame=P)
+
+        x = self.norm(x)
+
+        x = x.reshape(
+            B,
+            T,
+            P,
+            self.dim,
+        )
+
+        # Aggregate spatial tokens into one feature per frame.
+        feat = x.mean(dim=2)
+
+        # -----------------------------------------------------
+        # 5. Plan prediction head.
+        # -----------------------------------------------------
+
+        h = self.plan_head(feat).reshape(
+            B,
+            T,
+            self.n_plan,
+            6,
+            2,
+        )
+
+        # Denormalize plan means.
+        plan_mu = (
+            self.plan_mean
+            + self.plan_std * h[..., 0]
+        )
+
+        # Convert normalized log-scales into original units.
+        plan_log_b = (
+            h[..., 1]
+            + torch.log(self.plan_std)
+        )
+
+        # -----------------------------------------------------
+        # 6. Lane prediction head.
+        # -----------------------------------------------------
+
+        g = self.lane_head(feat)
+
+        lane_params = g[..., :24].reshape(
+            B,
+            T,
+            2,
+            6,
+            2,
+        )
+
+        lane_mu = (
+            self.lane_mean
+            + lane_params[..., 0]
+        )
+
+        lane_log_b = lane_params[..., 1]
+
+        lane_logit = g[..., 24:]
+
+        # -----------------------------------------------------
+        # 7. Action prediction head.
+        # -----------------------------------------------------
+
+        u = self.action_head(feat)
+
+        action_mu = u[..., :2]
+        action_log_b = u[..., 2:]
+
+        # -----------------------------------------------------
+        # 8. Unvision reconstruction head.
+        # -----------------------------------------------------
+
+        recon = self.unvision(
+            recon_tokens.mean(dim=2)
+        ).reshape(
+            B,
+            T,
+            1,
+            16,
+            32,
+        )
+
+        # -----------------------------------------------------
+        # 9. Return predictions.
+        # -----------------------------------------------------
+
+        return {
+            "plan_mu": plan_mu,
+            "plan_log_b": plan_log_b,
+            "lane_mu": lane_mu,
+            "lane_log_b": lane_log_b,
+            "lane_logit": lane_logit,
+            "action_mu": action_mu,
+            "action_log_b": action_log_b,
+            "recon": recon,
+            "feat": feat,
+        }
+

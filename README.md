@@ -25,6 +25,7 @@ python scaffold.py
 - [x] **3.** plan_to_action
 - [x] **4.** FrameEncoder
 - [x] **5.** TemporalBlock
+- [x] **6.** DrivingPolicy
 
 ---
 
