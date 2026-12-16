@@ -215,7 +215,7 @@
               
             </div>
           
-            <div class="part-reveal" style="opacity: 0.6">
+            <div class="part-reveal" style="opacity: 1">
               <h3 class="part-title">Part 2: The Policy</h3>
               <p class="part-description">Build the driving policy: an encoder that turns every camera frame into tokens, either one pooled token per frame (the idea of Scarab, the small model) or a small grid of tokens (the idea of Springbok, the large one), and a causal transformer that reads the tokens of the last 2 seconds and never looks at a later frame, followed by the heads for the plan, the lane lines, the action and the Unvision reconstruction. From the model card: the token counts (32 per frame as a 4 x 8 grid, or 1 by spatial average pooling), the 512-dimensional tokens and the four-layer, eight-head causal transformer over the previous 2 seconds. This project&#39;s own small version: the encoder&#39;s insides, the widths and the heads&#39; insides.</p>
               

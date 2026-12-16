@@ -750,3 +750,201 @@ def plan_to_action(plan, t_s, t_a):
         dim=-1,
     )
 
+# Step 4 - FrameEncoder
+import torch.nn as nn
+
+
+class FrameEncoder(nn.Module):
+    """
+    Convert camera frames into spatially pooled visual tokens.
+
+    Each frame is divided into non-overlapping patches. Every patch
+    is embedded into a feature vector, receives a learnable positional
+    embedding, and passes through a residual MLP.
+
+    The resulting patch tokens are spatially averaged into the
+    requested output grid.
+
+    Input:
+        frames: Tensor of shape (N, 1, H, W).
+
+    Output:
+        Tensor of shape (N, grid[0] * grid[1], dim).
+    """
+
+    def __init__(self, dim=32, grid=(1, 1), patch=4, image=(16, 32)):
+        super().__init__()
+
+        # Convert spatial configurations into tuples.
+        grid = tuple(grid)
+        image = tuple(image)
+
+        # Validate constructor arguments.
+        if len(grid) != 2 or len(image) != 2:
+            raise ValueError("grid and image must each contain two dimensions.")
+
+        if patch <= 0:
+            raise ValueError("patch must be positive.")
+
+        if dim <= 0:
+            raise ValueError("dim must be positive.")
+
+        if any(side <= 0 for side in image):
+            raise ValueError("Image dimensions must be positive.")
+
+        if any(side <= 0 for side in grid):
+            raise ValueError("Grid dimensions must be positive.")
+
+        # Every image dimension must be divisible by the patch size.
+        if image[0] % patch != 0 or image[1] % patch != 0:
+            raise ValueError(
+                "Each image dimension must be divisible by patch."
+            )
+
+        # Number of patches along height and width.
+        patch_rows = image[0] // patch
+        patch_cols = image[1] // patch
+
+        # The patch grid must be divisible by the requested output grid.
+        if patch_rows % grid[0] != 0 or patch_cols % grid[1] != 0:
+            raise ValueError(
+                "Each patch-grid dimension must be divisible "
+                "by its corresponding output-grid dimension."
+            )
+
+        # Store configuration.
+        self.dim = dim
+        self.grid = grid
+        self.patches = (patch_rows, patch_cols)
+        self.image = image
+
+        # Total number of patches in one frame.
+        n_patches = self.patches[0] * self.patches[1]
+
+        # 1. Patch embedding.
+        # Each non-overlapping image patch becomes a dim-dimensional token.
+        self.embed = nn.Conv2d(
+            1,
+            dim,
+            kernel_size=patch,
+            stride=patch,
+        )
+
+        # 2. Learnable positional embeddings.
+        self.pos = nn.Parameter(
+            0.02 * torch.randn(n_patches, dim)
+        )
+
+        # 3. Residual MLP.
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(dim),
+            nn.Linear(dim, 2 * dim),
+            nn.GELU(),
+            nn.Linear(2 * dim, dim),
+        )
+
+        # 4. Final layer normalization.
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, frames):
+        """
+        Encode a batch of camera frames into spatial visual tokens.
+
+        Args:
+            frames: Tensor of shape (N, 1, H, W).
+
+        Returns:
+            Tensor of shape (N, grid[0] * grid[1], dim).
+        """
+
+        # Validate input dimensions.
+        if frames.ndim != 4:
+            raise ValueError("frames must have shape (N, 1, H, W).")
+
+        if frames.shape[1] != 1:
+            raise ValueError("frames must have exactly one input channel.")
+
+        if tuple(frames.shape[-2:]) != self.image:
+            raise ValueError(
+                f"Expected image dimensions {self.image}, "
+                f"but received {tuple(frames.shape[-2:])}."
+            )
+
+        N = frames.shape[0]
+
+        # -----------------------------------------------------
+        # 1. Generate patch tokens.
+        # -----------------------------------------------------
+
+        # Conv2d output:
+        # (N, dim, patch_rows, patch_cols)
+        x = self.embed(frames)
+
+        # Flatten the spatial dimensions and transpose:
+        # (N, dim, n_patches) -> (N, n_patches, dim)
+        #
+        # Flattening preserves row-by-row patch ordering.
+        x = x.flatten(2).transpose(1, 2)
+
+        # Add learnable positional embeddings.
+        x = x + self.pos.unsqueeze(0)
+
+        # -----------------------------------------------------
+        # 2. Residual MLP and layer normalization.
+        # -----------------------------------------------------
+
+        # Apply the residual MLP and normalize the result.
+        x = self.norm(x + self.mlp(x))
+
+        # -----------------------------------------------------
+        # 3. Spatial block averaging.
+        # -----------------------------------------------------
+
+        patch_rows, patch_cols = self.patches
+        grid_rows, grid_cols = self.grid
+
+        # Number of patch rows and columns in each output block.
+        block_h = patch_rows // grid_rows
+        block_w = patch_cols // grid_cols
+
+        # Restore the two-dimensional patch-grid structure.
+        x = x.reshape(
+            N,
+            patch_rows,
+            patch_cols,
+            self.dim,
+        )
+
+        # Divide the patch grid into spatial blocks.
+        #
+        # Shape:
+        # (N, grid_rows, block_h, grid_cols, block_w, dim)
+        x = x.reshape(
+            N,
+            grid_rows,
+            block_h,
+            grid_cols,
+            block_w,
+            self.dim,
+        )
+
+        # Average over the patch rows and columns inside each block.
+        #
+        # Result:
+        # (N, grid_rows, grid_cols, dim)
+        x = x.mean(dim=(2, 4))
+
+        # -----------------------------------------------------
+        # 4. Flatten the output grid into tokens.
+        # -----------------------------------------------------
+
+        # Preserve row-by-row output block ordering.
+        # Final shape: (N, grid_rows * grid_cols, dim)
+        x = x.reshape(
+            N,
+            grid_rows * grid_cols,
+            self.dim,
+        )
+
+        return x
+
