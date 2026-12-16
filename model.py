@@ -554,3 +554,199 @@ def plan_labels(pos, vel, acc, dt=0.2, horizon=10.0, n=33):
 
     return plan
 
+# Step 3 - plan_to_action
+def plan_at(plan, column, t):
+    """
+    Read a plan column at arbitrary times using linear interpolation.
+
+    The plan is defined on the quadratic time grid returned by
+    plan_times(n). Query times are clamped to the grid boundaries.
+
+    Args:
+        plan: Float tensor of shape (B, n, 6).
+        column: Column index to retrieve:
+            0 = x position
+            1 = y position
+            2 = heading
+            3 = speed
+            4 = yaw rate
+            5 = forward acceleration
+        t: Query times in seconds, shape (B,).
+
+    Returns:
+        Tensor of shape (B,) containing interpolated values.
+    """
+
+    # Validate inputs.
+    if plan.ndim != 3 or plan.shape[-1] != 6:
+        raise ValueError("plan must have shape (B, n, 6).")
+
+    if plan.shape[1] < 2:
+        raise ValueError("plan must contain at least two time points.")
+
+    if not isinstance(column, int) or not 0 <= column < 6:
+        raise ValueError("column must be an integer between 0 and 5.")
+
+    B, n, _ = plan.shape
+
+    if t.ndim != 1 or t.shape[0] != B:
+        raise ValueError("t must have shape (B,).")
+
+    if not plan.is_floating_point():
+        raise ValueError("plan must have a floating-point dtype.")
+
+    # Obtain the time grid used by the plan.
+    grid = plan_times(n).to(
+        device=plan.device,
+        dtype=plan.dtype,
+    )
+
+    # Move query times to the plan's device and dtype.
+    # Clamp queries to the valid time interval.
+    query = t.to(
+        device=plan.device,
+        dtype=plan.dtype,
+    ).clamp(min=grid[0], max=grid[-1])
+
+    # Find the upper interpolation index.
+    # right=True ensures an exact grid-time match uses that point
+    # as the lower endpoint with interpolation weight zero.
+    upper_idx = torch.searchsorted(
+        grid,
+        query.contiguous(),
+        right=True,
+    )
+
+    # Keep both interpolation indices within valid boundaries.
+    upper_idx = upper_idx.clamp(min=1, max=n - 1)
+    lower_idx = upper_idx - 1
+
+    # Retrieve the two surrounding grid times.
+    t0 = grid[lower_idx]
+    t1 = grid[upper_idx]
+
+    # Calculate linear interpolation weights.
+    alpha = (query - t0) / (t1 - t0)
+
+    # Select the requested plan column.
+    values = plan[:, :, column]
+
+    # Gather the values at the lower and upper indices.
+    y0 = values.gather(
+        dim=1,
+        index=lower_idx.unsqueeze(1),
+    ).squeeze(1)
+
+    y1 = values.gather(
+        dim=1,
+        index=upper_idx.unsqueeze(1),
+    ).squeeze(1)
+
+    # Linear interpolation:
+    # y(t) = y0 + alpha * (y1 - y0)
+    return y0 + alpha * (y1 - y0)
+
+
+def plan_to_action(plan, t_s, t_a):
+    """
+    Convert a future driving plan into lateral and longitudinal
+    acceleration targets.
+
+    Steering-related acceleration:
+        a_lat = v0 * (2 * dpsi / t_s - w0)
+
+    Longitudinal acceleration:
+        a_long = 2 * dv / t_a - a0
+
+    Args:
+        plan: Float tensor of shape (B, n, 6).
+        t_s: Steering lookahead times, shape (B,).
+        t_a: Acceleration lookahead times, shape (B,).
+
+    Returns:
+        Tensor of shape (B, 2), containing:
+            Column 0: Lateral acceleration (m/s^2).
+            Column 1: Longitudinal acceleration (m/s^2).
+    """
+
+    # Validate the plan.
+    if plan.ndim != 3 or plan.shape[-1] != 6:
+        raise ValueError("plan must have shape (B, n, 6).")
+
+    B = plan.shape[0]
+
+    # Validate lookahead time dimensions.
+    if t_s.ndim != 1 or t_s.shape[0] != B:
+        raise ValueError("t_s must have shape (B,).")
+
+    if t_a.ndim != 1 or t_a.shape[0] != B:
+        raise ValueError("t_a must have shape (B,).")
+
+    if not plan.is_floating_point():
+        raise ValueError("plan must have a floating-point dtype.")
+
+    # Match the plan's device and dtype.
+    t_s = t_s.to(device=plan.device, dtype=plan.dtype)
+    t_a = t_a.to(device=plan.device, dtype=plan.dtype)
+
+    # Lookahead times must be positive because they appear
+    # in the denominators of the action equations.
+    if torch.any(t_s <= 0) or torch.any(t_a <= 0):
+        raise ValueError("Lookahead times must be positive.")
+
+    # ---------------------------------------------------------
+    # 1. Extract the initial vehicle state.
+    # ---------------------------------------------------------
+
+    # Plan columns:
+    # 2 = heading
+    # 3 = speed
+    # 4 = yaw rate
+    # 5 = forward acceleration
+
+    v0 = plan[:, 0, 3]
+    w0 = plan[:, 0, 4]
+    a0 = plan[:, 0, 5]
+
+    psi0 = plan[:, 0, 2]
+
+    # ---------------------------------------------------------
+    # 2. Calculate the heading change at the steering horizon.
+    # ---------------------------------------------------------
+
+    psi_s = plan_at(plan, 2, t_s)
+
+    # Heading change relative to the initial plan point.
+    dpsi = psi_s - psi0
+
+    # ---------------------------------------------------------
+    # 3. Calculate the speed change at the acceleration horizon.
+    # ---------------------------------------------------------
+
+    v_a = plan_at(plan, 3, t_a)
+
+    # Speed change relative to the initial speed.
+    dv = v_a - v0
+
+    # ---------------------------------------------------------
+    # 4. Convert the plan into acceleration targets.
+    # ---------------------------------------------------------
+
+    # Lateral acceleration:
+    # a_lat = v0 * (2 * dpsi / t_s - w0)
+    a_lat = v0 * (
+        2.0 * dpsi / t_s - w0
+    )
+
+    # Longitudinal acceleration:
+    # a_long = 2 * dv / t_a - a0
+    a_long = (
+        2.0 * dv / t_a - a0
+    )
+
+    # Return [lateral acceleration, longitudinal acceleration].
+    return torch.stack(
+        [a_lat, a_long],
+        dim=-1,
+    )
+

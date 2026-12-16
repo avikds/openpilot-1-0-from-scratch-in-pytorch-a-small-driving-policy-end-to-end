@@ -22,6 +22,7 @@ python scaffold.py
 
 - [x] **1.** kalman_smooth
 - [x] **2.** plan_labels
+- [x] **3.** plan_to_action
 
 ---
 
