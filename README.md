@@ -31,6 +31,7 @@ python scaffold.py
 - [x] **9.** pretrain
 - [x] **10.** drive
 - [x] **11.** reward_terms
+- [x] **12.** td3_update
 
 ---
 

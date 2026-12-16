@@ -3067,3 +3067,417 @@ def smoothness_cost(
 
     return cost
 
+# Step 12 - td3_update
+class Critic(nn.Module):
+    """
+    Twin-critic network component for TD3.
+
+    Estimates the Q-value of a state-action pair by concatenating
+    the temporal feature representation and the driving action.
+
+    Args:
+        feat_dim: Dimension of the temporal feature vector.
+        hidden: Hidden-layer dimension.
+
+    Input:
+        feat: Tensor of shape (B, feat_dim).
+        action: Tensor of shape (B, 2).
+
+    Output:
+        Q-values of shape (B,).
+    """
+
+    def __init__(self, feat_dim, hidden=64):
+        super().__init__()
+
+        if feat_dim <= 0 or hidden <= 0:
+            raise ValueError("feat_dim and hidden must be positive.")
+
+        # The critic receives the state features and two action values.
+        self.net = nn.Sequential(
+            nn.Linear(feat_dim + 2, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+            nn.Linear(hidden, 1),
+        )
+
+    def forward(self, feat, action):
+        """
+        Estimate Q-values for the given state-action pairs.
+
+        Args:
+            feat: State features, shape (B, feat_dim).
+            action: Driving actions, shape (B, 2).
+
+        Returns:
+            Q-values, shape (B,).
+        """
+
+        if feat.ndim != 2 or action.ndim != 2:
+            raise ValueError(
+                "feat and action must both be two-dimensional."
+            )
+
+        if feat.shape[0] != action.shape[0]:
+            raise ValueError(
+                "feat and action must have the same batch size."
+            )
+
+        if action.shape[-1] != 2:
+            raise ValueError("action must have shape (B, 2).")
+
+        # Concatenate state features and action values.
+        x = torch.cat(
+            [feat, action],
+            dim=-1,
+        )
+
+        # Predict one Q-value per batch element.
+        return self.net(x).squeeze(-1)
+
+
+def soft_update(target, source, tau):
+    """
+    Perform a Polyak soft update of target-network parameters.
+
+    Update rule:
+
+        target = (1 - tau) * target + tau * source
+
+    The operation is performed in place without gradient tracking.
+
+    Args:
+        target: Target neural network.
+        source: Source neural network.
+        tau: Soft-update coefficient.
+
+    Returns:
+        None.
+    """
+
+    if not 0.0 <= tau <= 1.0:
+        raise ValueError("tau must be between 0 and 1.")
+
+    # Target networks are updated without gradient tracking.
+    with torch.no_grad():
+
+        for target_param, source_param in zip(
+            target.parameters(),
+            source.parameters(),
+        ):
+            target_param.mul_(1.0 - tau)
+            target_param.add_(
+                source_param,
+                alpha=tau,
+            )
+
+
+def td3_update(
+    agent,
+    batch,
+    step,
+    gamma=0.5,
+    tau=0.005,
+    policy_noise=0.2,
+    noise_clip=0.5,
+    policy_delay=2,
+    smooth_weight=1.0,
+    a_max=4.0,
+    generator=None,
+    update_actor=True,
+):
+    """
+    Perform one TD3 optimization update.
+
+    The two critic networks are updated on every call. The actor
+    and all target networks are updated only when the delayed
+    policy-update condition is satisfied.
+
+    Target action smoothing is used to improve critic training.
+
+    The actor objective combines Q-value maximization with the
+    driving smoothness penalty.
+
+    Args:
+        agent: Dictionary containing:
+            actor:       Online action network.
+            actor_targ:  Target action network.
+            q1:          First online critic.
+            q2:          Second online critic.
+            q1_targ:     First target critic.
+            q2_targ:     Second target critic.
+            actor_opt:   Actor optimizer.
+            critic_opt:  Joint critic optimizer.
+
+        batch: Dictionary containing:
+            feat:        Current features, (B, d).
+            action:      Recorded actions, (B, 2).
+            reward:      Rewards, (B,).
+            next_feat:   Next-state features, (B, d).
+            done:        Episode termination flags, (B,).
+            prev_action: Previous actions, (B, 2).
+            speed:       Vehicle speeds, (B,).
+
+        step: Current update step.
+        gamma: Discount factor.
+        tau: Target-network soft-update coefficient.
+        policy_noise: Standard deviation of target policy noise.
+        noise_clip: Maximum magnitude of target policy noise.
+        policy_delay: Number of critic updates between actor updates.
+        smooth_weight: Weight of the smoothness penalty.
+        a_max: Maximum target-action magnitude.
+        generator: Optional PyTorch random generator.
+        update_actor: Whether actor updates are enabled.
+
+    Returns:
+        Dictionary containing:
+            critic: Python float containing the critic loss.
+            actor: Python float containing the actor loss,
+                   or None when the actor is not updated.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate configuration.
+    # ---------------------------------------------------------
+
+    if step < 0:
+        raise ValueError("step must be non-negative.")
+
+    if gamma < 0:
+        raise ValueError("gamma must be non-negative.")
+
+    if policy_delay <= 0:
+        raise ValueError("policy_delay must be positive.")
+
+    if policy_noise < 0 or noise_clip < 0:
+        raise ValueError("Noise parameters must be non-negative.")
+
+    if a_max <= 0:
+        raise ValueError("a_max must be positive.")
+
+    # ---------------------------------------------------------
+    # 2. Retrieve training data.
+    # ---------------------------------------------------------
+
+    feat = batch["feat"]
+    action = batch["action"]
+    reward = batch["reward"]
+    next_feat = batch["next_feat"]
+    done = batch["done"]
+
+    prev_action = batch["prev_action"]
+    speed = batch["speed"]
+
+    # ---------------------------------------------------------
+    # 3. Calculate the target Q-value without gradients.
+    # ---------------------------------------------------------
+
+    with torch.no_grad():
+
+        # Generate Gaussian target-policy smoothing noise.
+        noise = (
+            policy_noise
+            * torch.randn(
+                action.shape,
+                generator=generator,
+                device=action.device,
+                dtype=action.dtype,
+            )
+        )
+
+        # Clip the noise to the specified range.
+        noise = noise.clamp(
+            min=-noise_clip,
+            max=noise_clip,
+        )
+
+        # Generate the target action using the target actor.
+        target_action = agent["actor_targ"](
+            next_feat
+        )[:, :2]
+
+        # Add clipped smoothing noise and constrain the action.
+        target_action = (
+            target_action + noise
+        ).clamp(
+            min=-a_max,
+            max=a_max,
+        )
+
+        # Evaluate the next state-action pair using both target critics.
+        target_q1 = agent["q1_targ"](
+            next_feat,
+            target_action,
+        )
+
+        target_q2 = agent["q2_targ"](
+            next_feat,
+            target_action,
+        )
+
+        # Use the smaller Q-value to reduce overestimation.
+        target_q = torch.minimum(
+            target_q1,
+            target_q2,
+        )
+
+        # Bellman target:
+        #
+        # y = reward + gamma * (1 - done) * min(Q1', Q2')
+        y = (
+            reward
+            + gamma
+            * (1.0 - done.to(dtype=reward.dtype))
+            * target_q
+        )
+
+    # ---------------------------------------------------------
+    # 4. Update both online critics.
+    # ---------------------------------------------------------
+
+    # Evaluate both critics using the recorded action.
+    current_q1 = agent["q1"](
+        feat,
+        action,
+    )
+
+    current_q2 = agent["q2"](
+        feat,
+        action,
+    )
+
+    # Combined critic mean squared error.
+    critic_loss = (
+        F.mse_loss(current_q1, y)
+        + F.mse_loss(current_q2, y)
+    )
+
+    # Clear gradients for both critics.
+    agent["critic_opt"].zero_grad(
+        set_to_none=True
+    )
+
+    # Backpropagate the combined critic loss.
+    critic_loss.backward()
+
+    # Update both critics using the joint optimizer.
+    agent["critic_opt"].step()
+
+    # ---------------------------------------------------------
+    # 5. Update the actor periodically.
+    # ---------------------------------------------------------
+
+    actor_loss_value = None
+
+    if update_actor and step % policy_delay == 0:
+
+        # Freeze critic parameters during the actor update.
+        # Gradients must still flow through the critic's action
+        # input so that the actor can receive policy gradients.
+        critic_parameters = (
+            list(agent["q1"].parameters())
+            + list(agent["q2"].parameters())
+        )
+
+        previous_requires_grad = [
+            parameter.requires_grad
+            for parameter in critic_parameters
+        ]
+
+        try:
+            for parameter in critic_parameters:
+                parameter.requires_grad_(False)
+
+            # -------------------------------------------------
+            # 5a. Generate the current actor's actions.
+            # -------------------------------------------------
+
+            actor_action = agent["actor"](
+                feat
+            )[:, :2]
+
+            # -------------------------------------------------
+            # 5b. Maximize the first critic's Q-value.
+            # -------------------------------------------------
+
+            q_actor = agent["q1"](
+                feat,
+                actor_action,
+            )
+
+            policy_loss = -q_actor.mean()
+
+            # -------------------------------------------------
+            # 5c. Calculate the driving smoothness penalty.
+            # -------------------------------------------------
+
+            smooth_loss = smoothness_cost(
+                actor_action[:, 0],
+                actor_action[:, 1],
+                prev_action[:, 0],
+                prev_action[:, 1],
+                speed,
+            ).mean()
+
+            # Total actor objective.
+            actor_loss = (
+                policy_loss
+                + smooth_weight * smooth_loss
+            )
+
+            # -------------------------------------------------
+            # 5d. Update actor parameters.
+            # -------------------------------------------------
+
+            agent["actor_opt"].zero_grad(
+                set_to_none=True
+            )
+
+            actor_loss.backward()
+
+            agent["actor_opt"].step()
+
+            actor_loss_value = float(
+                actor_loss.detach().item()
+            )
+
+        finally:
+            # Restore critic gradient settings.
+            for parameter, requires_grad in zip(
+                critic_parameters,
+                previous_requires_grad,
+            ):
+                parameter.requires_grad_(requires_grad)
+
+        # -----------------------------------------------------
+        # 5e. Soft-update all target networks.
+        # -----------------------------------------------------
+
+        soft_update(
+            agent["actor_targ"],
+            agent["actor"],
+            tau,
+        )
+
+        soft_update(
+            agent["q1_targ"],
+            agent["q1"],
+            tau,
+        )
+
+        soft_update(
+            agent["q2_targ"],
+            agent["q2"],
+            tau,
+        )
+
+    # ---------------------------------------------------------
+    # 6. Return scalar training metrics.
+    # ---------------------------------------------------------
+
+    return {
+        "critic": float(critic_loss.detach().item()),
+        "actor": actor_loss_value,
+    }
+
