@@ -33,6 +33,7 @@ python scaffold.py
 - [x] **11.** reward_terms
 - [x] **12.** td3_update
 - [x] **13.** post_train
+- [x] **14.** distill
 
 ---
 

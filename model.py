@@ -3824,3 +3824,298 @@ def post_train(
         "buffer": buffer,
     }
 
+# Step 14 - distill
+def distill(
+    student,
+    teacher,
+    data,
+    steps,
+    batch_size=32,
+    lr=0.001,
+    gt_weight=1.0,
+    anchor_weight=0.0,
+    lookahead=(0.1, 1.0),
+    generator=None,
+):
+    """
+    Train a student driving policy to match a teacher's predictions.
+
+    The training objective combines:
+
+        1. Knowledge distillation loss (L_KD).
+        2. Optional ground-truth supervision loss (L_GT).
+        3. Optional weight anchoring penalty.
+
+    The total objective is:
+
+        L = L_KD
+            + gt_weight * L_GT
+            + anchor_weight * ||W - W0||^2
+
+    The teacher is evaluated without gradient tracking.
+    The student is trained in place.
+
+    Args:
+        student: Smaller DrivingPolicy model to train.
+        teacher: Larger, trained DrivingPolicy model.
+        data: Recorded training drives or cached simulation windows.
+        steps: Number of optimization iterations.
+        batch_size: Number of sampled training windows.
+        lr: AdamW learning rate.
+        gt_weight: Weight applied to ground-truth supervision.
+        anchor_weight: Weight applied to the parameter anchoring penalty.
+        lookahead: Minimum and maximum random lookahead times.
+        generator: Optional PyTorch random number generator.
+
+    Returns:
+        List of scalar training losses as Python floats.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate training configuration.
+    # ---------------------------------------------------------
+
+    if steps < 0:
+        raise ValueError("steps must be non-negative.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if lr <= 0:
+        raise ValueError("lr must be positive.")
+
+    if gt_weight < 0 or anchor_weight < 0:
+        raise ValueError("Loss weights must be non-negative.")
+
+    if len(lookahead) != 2:
+        raise ValueError("lookahead must contain (lo, hi).")
+
+    lo, hi = lookahead
+
+    if lo <= 0 or hi < lo:
+        raise ValueError(
+            "Lookahead bounds must satisfy 0 < lo <= hi."
+        )
+
+    if gt_weight != 0 and "plan" not in data:
+        raise ValueError(
+            "Ground-truth training requires plan labels."
+        )
+
+    # ---------------------------------------------------------
+    # 2. Preserve the original student parameters.
+    # ---------------------------------------------------------
+
+    # Create detached copies of every student parameter.
+    # These serve as the reference weights W0 for the
+    # optional anchoring regularization.
+    initial_weights = [
+        parameter.detach().clone()
+        for parameter in student.parameters()
+    ]
+
+    # ---------------------------------------------------------
+    # 3. Initialize optimizer and model modes.
+    # ---------------------------------------------------------
+
+    optimizer = torch.optim.AdamW(
+        student.parameters(),
+        lr=lr,
+        weight_decay=0.0,
+    )
+
+    student.train()
+    teacher.eval()
+
+    losses = []
+
+    # ---------------------------------------------------------
+    # 4. Knowledge distillation training loop.
+    # ---------------------------------------------------------
+
+    for step in range(steps):
+
+        # -----------------------------------------------------
+        # 4a. Sample training windows.
+        # -----------------------------------------------------
+
+        n_idx, k_idx = sample_windows(
+            data,
+            batch_size,
+            student.n_frames,
+            generator=generator,
+        )
+
+        batch = window_batch(
+            data,
+            n_idx,
+            k_idx,
+            student.n_frames,
+        )
+
+        # -----------------------------------------------------
+        # 4b. Select steering and acceleration lookahead times.
+        # -----------------------------------------------------
+
+        if "lookahead" in batch:
+
+            # Use pre-recorded lookahead times when available.
+            look = batch["lookahead"]
+
+        else:
+
+            # Otherwise, sample independent random lookahead
+            # times for steering and acceleration.
+            random_values = torch.rand(
+                batch_size,
+                2,
+                generator=generator,
+            )
+
+            random_values = random_values.to(
+                device=batch["frames"].device,
+                dtype=batch["frames"].dtype,
+            )
+
+            look = lo + (hi - lo) * random_values
+
+        # Ensure consistent device and dtype.
+        look = look.to(
+            device=batch["frames"].device,
+            dtype=batch["frames"].dtype,
+        )
+
+        # -----------------------------------------------------
+        # 4c. Generate teacher predictions without gradients.
+        # -----------------------------------------------------
+
+        with torch.no_grad():
+
+            teacher_out = teacher(
+                batch["frames"],
+                look,
+                batch["speed"],
+            )
+
+            # Construct soft targets from teacher predictions.
+            #
+            # The sigmoid converts teacher lane logits into
+            # soft lane-presence probabilities.
+            B, T = batch["speed"].shape
+
+            soft = {
+                "plan": teacher_out["plan_mu"],
+                "lane": teacher_out["lane_mu"],
+                "lane_present": torch.sigmoid(
+                    teacher_out["lane_logit"]
+                ),
+                "has_lane": torch.ones(
+                    B,
+                    T,
+                    device=batch["frames"].device,
+                    dtype=batch["frames"].dtype,
+                ),
+                "action": teacher_out["action_mu"],
+            }
+
+        # -----------------------------------------------------
+        # 4d. Generate student predictions.
+        # -----------------------------------------------------
+
+        student_out = student(
+            batch["frames"],
+            look,
+            batch["speed"],
+        )
+
+        # -----------------------------------------------------
+        # 4e. Calculate knowledge distillation loss.
+        # -----------------------------------------------------
+
+        # The student learns to match:
+        #   - Teacher plan predictions.
+        #   - Teacher lane geometry.
+        #   - Teacher lane-presence probabilities.
+        #   - Teacher action predictions.
+        #
+        # Reconstruction is excluded from the KD objective.
+
+        kd_loss, _ = pretrain_loss(
+            student_out,
+            soft,
+            weights={"unvision": 0.0},
+        )
+
+        total_loss = kd_loss
+
+        # -----------------------------------------------------
+        # 4f. Optionally calculate ground-truth supervision.
+        # -----------------------------------------------------
+
+        if gt_weight != 0:
+
+            # Generate action labels from the ground-truth plans.
+            batch["action"] = actions_for(
+                batch["plan"],
+                look,
+            )
+
+            gt_loss, _ = pretrain_loss(
+                student_out,
+                batch,
+            )
+
+            total_loss = (
+                total_loss
+                + gt_weight * gt_loss
+            )
+
+        # -----------------------------------------------------
+        # 4g. Optionally calculate weight anchoring penalty.
+        # -----------------------------------------------------
+
+        if anchor_weight != 0:
+
+            # Penalize the squared distance between current
+            # student weights and their original values W0.
+            #
+            # All student parameters are included.
+
+            anchor_loss = sum(
+                (
+                    parameter - initial_parameter
+                ).square().sum()
+                for parameter, initial_parameter in zip(
+                    student.parameters(),
+                    initial_weights,
+                )
+            )
+
+            total_loss = (
+                total_loss
+                + anchor_weight * anchor_loss
+            )
+
+        # -----------------------------------------------------
+        # 4h. Backpropagation and optimization.
+        # -----------------------------------------------------
+
+        optimizer.zero_grad(set_to_none=True)
+
+        total_loss.backward()
+
+        # Clip the global gradient norm for stable optimization.
+        torch.nn.utils.clip_grad_norm_(
+            student.parameters(),
+            max_norm=1.0,
+        )
+
+        optimizer.step()
+
+        # Record the complete training objective as a Python float.
+        losses.append(
+            float(total_loss.detach().item())
+        )
+
+    return losses
+
