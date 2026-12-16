@@ -2407,3 +2407,445 @@ def pretrain(
 
     return losses
 
+# Step 10 - drive
+def segment_scores(log):
+    """
+    Calculate lateral tracking performance across road segments.
+
+    Each road represents one independent segment.
+
+    Metrics:
+        mae:
+            Mean of the per-segment mean absolute lateral offsets.
+
+        resets:
+            Average number of resets per segment.
+
+        adjusted:
+            Mean reset-adjusted lateral error, including a penalty
+            of 3/26 meters for each reset.
+
+    Args:
+        log: Dictionary containing:
+            offset: Tensor of shape (n, steps), lateral offsets in meters.
+            reset: Tensor of shape (n, steps), reset indicators.
+
+    Returns:
+        Dictionary containing Python floats:
+            {"mae": ..., "resets": ..., "adjusted": ...}
+    """
+
+    # Retrieve logged lateral offsets and reset indicators.
+    offset = log["offset"]
+    reset = log["reset"]
+
+    if offset.ndim != 2 or reset.shape != offset.shape:
+        raise ValueError(
+            "offset and reset must have matching shape (n, steps)."
+        )
+
+    if offset.shape[0] == 0 or offset.shape[1] == 0:
+        raise ValueError("The log must contain at least one segment and step.")
+
+    # Calculate mean absolute lateral offset independently
+    # for each road segment.
+    segment_mae = offset.abs().mean(dim=1)
+
+    # Calculate total resets independently for each segment.
+    segment_resets = reset.to(
+        device=offset.device,
+        dtype=offset.dtype,
+    ).sum(dim=1)
+
+    # Average the individual segment metrics.
+    mae = segment_mae.mean()
+
+    resets = segment_resets.mean()
+
+    # Model-card reset adjustment:
+    # Each reset adds 3/26 meters to the segment error.
+    adjusted = (
+        segment_mae + (3.0 / 26.0) * segment_resets
+    ).mean()
+
+    return {
+        "mae": float(mae.item()),
+        "resets": float(resets.item()),
+        "adjusted": float(adjusted.item()),
+    }
+
+
+def drive(
+    policy,
+    roads,
+    steps=150,
+    lag_noise=0.1,
+    action_noise=0.0,
+    generator=None,
+    record=False,
+):
+    """
+    Run the driving policy in closed-loop simulation.
+
+    The expert first drives the vehicle through a warm-up period
+    so that a complete temporal observation window is available.
+
+    Subsequently, the policy predicts lateral and longitudinal
+    acceleration commands. Lateral acceleration is converted into
+    a curvature command before being passed to the simulator.
+
+    Vehicles that leave their lane are reset.
+
+    Args:
+        policy: Trained DrivingPolicy instance.
+        roads: Simulator road configuration.
+        steps: Number of closed-loop policy steps.
+        lag_noise: Multiplicative noise applied to lookahead times.
+        action_noise: Optional Gaussian noise applied to policy actions.
+        generator: Optional PyTorch random number generator.
+        record: Whether to record temporal features and all observations.
+
+    Returns:
+        Dictionary containing tensors of shape (n, steps):
+            offset
+            reset
+            acc_lat
+            acc_long
+            cmd_lat
+            cmd_long
+            speed
+            fc_lat
+            fc_long
+
+        Also contains:
+            lookahead: (n, 2)
+
+        When record=True, additionally returns:
+            feat:   (n, steps + 1, dim)
+            frames: (n, n_frames + steps, 1, 16, 32)
+            speeds: (n, n_frames + steps)
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate configuration.
+    # ---------------------------------------------------------
+
+    if steps <= 0:
+        raise ValueError("steps must be positive.")
+
+    if lag_noise < 0 or action_noise < 0:
+        raise ValueError("Noise levels must be non-negative.")
+
+    n = roads["tau_s"].shape[0]
+
+    if n == 0:
+        raise ValueError("At least one road segment is required.")
+
+    T = policy.n_frames
+
+    # ---------------------------------------------------------
+    # 2. Initialize the vehicle states.
+    # ---------------------------------------------------------
+
+    # Initialize all vehicles at their starting states.
+    state = start_state(
+        roads,
+        generator,
+        offset_std=0.0,
+    )
+
+    # Store the first camera observation and speed.
+    frames = [
+        render(roads, state, generator)
+    ]
+
+    speeds = [
+        state["v"]
+    ]
+
+    # ---------------------------------------------------------
+    # 3. Expert-driver warm-up.
+    # ---------------------------------------------------------
+
+    # Collect enough historical observations for the temporal policy.
+    for _ in range(T - 1):
+
+        # Obtain the expert's steering and acceleration commands.
+        expert_action = expert_command(
+            roads,
+            state,
+        )
+
+        # Advance the simulator using the expert driver.
+        state = world_step(
+            roads,
+            state,
+            *expert_action,
+        )
+
+        # Record the updated vehicle observation.
+        frames.append(
+            render(roads, state, generator)
+        )
+
+        speeds.append(state["v"])
+
+    # ---------------------------------------------------------
+    # 4. Generate noisy lookahead times.
+    # ---------------------------------------------------------
+
+    # Sample multiplicative Gaussian lag noise.
+    #
+    # tau_s: nominal steering lookahead.
+    # tau_a: nominal acceleration lookahead.
+
+    lookahead = torch.stack(
+        [
+            roads["tau_s"],
+            roads["tau_a"],
+        ],
+        dim=1,
+    )
+
+    lookahead = lookahead * (
+        1.0
+        + lag_noise * torch.randn(
+            n,
+            2,
+            generator=generator,
+        )
+    )
+
+    # Clamp lookahead times to the valid range.
+    lookahead = lookahead.clamp(
+        min=0.05,
+        max=1.5,
+    )
+
+    # ---------------------------------------------------------
+    # 5. Prepare policy evaluation and logging.
+    # ---------------------------------------------------------
+
+    policy.eval()
+
+    log = {
+        "offset": [],
+        "reset": [],
+        "acc_lat": [],
+        "acc_long": [],
+        "cmd_lat": [],
+        "cmd_long": [],
+        "speed": [],
+        "fc_lat": [],
+        "fc_long": [],
+    }
+
+    # Temporal feature records are optional.
+    feature_records = []
+
+    # ---------------------------------------------------------
+    # 6. Closed-loop simulation.
+    # ---------------------------------------------------------
+
+    for _ in range(steps):
+
+        # -----------------------------------------------------
+        # 6a. Prepare the last T observations.
+        # -----------------------------------------------------
+
+        frame_window = torch.stack(
+            frames[-T:],
+            dim=1,
+        )
+
+        speed_window = torch.stack(
+            speeds[-T:],
+            dim=1,
+        )
+
+        # -----------------------------------------------------
+        # 6b. Obtain the policy action without gradients.
+        # -----------------------------------------------------
+
+        with torch.no_grad():
+
+            out = policy(
+                frame_window,
+                lookahead,
+                speed_window,
+            )
+
+            # The policy predicts [lateral acceleration,
+            # longitudinal acceleration] for every frame.
+            action = out["action_mu"][:, -1]
+
+            # Optionally add Gaussian exploration noise.
+            if action_noise != 0.0:
+                action = action + action_noise * torch.randn(
+                    n,
+                    2,
+                    generator=generator,
+                )
+
+            # Record the last-frame temporal feature.
+            if record:
+                feature_records.append(
+                    out["feat"][:, -1].detach().clone()
+                )
+
+        # -----------------------------------------------------
+        # 6c. Convert predicted accelerations into simulator commands.
+        # -----------------------------------------------------
+
+        # Current speed, before advancing the simulator.
+        v = state["v"]
+
+        # Predicted lateral and longitudinal accelerations.
+        cmd_lat = action[:, 0]
+        cmd_long = action[:, 1]
+
+        # Convert lateral acceleration into curvature:
+        #
+        # curvature = lateral_acceleration / max(speed, 3)^2
+        #
+        # The speed floor avoids division by a very small value.
+        curvature = cmd_lat / (
+            v.clamp_min(3.0).square()
+        )
+
+        # -----------------------------------------------------
+        # 6d. Advance the vehicle using the policy's commands.
+        # -----------------------------------------------------
+
+        state = world_step(
+            roads,
+            state,
+            curvature,
+            cmd_long,
+        )
+
+        # Measure actual lateral and longitudinal acceleration.
+        acc_lat, acc_long = accel_of(state)
+
+        # Preserve the lateral offset before any lane reset.
+        offset = state["e"]
+
+        # -----------------------------------------------------
+        # 6e. Reset vehicles that leave their lane.
+        # -----------------------------------------------------
+
+        state, was_reset = reset_lane(
+            roads,
+            state,
+        )
+
+        # Obtain the expert's forecast at the updated state.
+        fc_lat, fc_long = expert_forecast(
+            roads,
+            state,
+        )
+
+        # -----------------------------------------------------
+        # 6f. Record simulation metrics.
+        # -----------------------------------------------------
+
+        log["offset"].append(offset)
+        log["reset"].append(
+            torch.as_tensor(
+                was_reset,
+                device=offset.device,
+                dtype=torch.float32,
+            )
+        )
+
+        log["acc_lat"].append(acc_lat)
+        log["acc_long"].append(acc_long)
+
+        # These are the predicted acceleration commands,
+        # including any optional action noise.
+        log["cmd_lat"].append(cmd_lat)
+        log["cmd_long"].append(cmd_long)
+
+        # Record speed before the simulator step.
+        log["speed"].append(v)
+
+        log["fc_lat"].append(fc_lat)
+        log["fc_long"].append(fc_long)
+
+        # -----------------------------------------------------
+        # 6g. Append the new observation for the next step.
+        # -----------------------------------------------------
+
+        frames.append(
+            render(roads, state, generator)
+        )
+
+        speeds.append(
+            state["v"]
+        )
+
+    # ---------------------------------------------------------
+    # 7. Convert logged lists into tensors.
+    # ---------------------------------------------------------
+
+    result = {
+        key: torch.stack(values, dim=1)
+        for key, values in log.items()
+    }
+
+    result["lookahead"] = lookahead
+
+    # ---------------------------------------------------------
+    # 8. Optionally record features and all observations.
+    # ---------------------------------------------------------
+
+    if record:
+
+        # One final forward pass after the last policy step
+        # supplies the additional terminal temporal feature.
+
+        final_frames = torch.stack(
+            frames[-T:],
+            dim=1,
+        )
+
+        final_speeds = torch.stack(
+            speeds[-T:],
+            dim=1,
+        )
+
+        with torch.no_grad():
+
+            final_out = policy(
+                final_frames,
+                lookahead,
+                final_speeds,
+            )
+
+            feature_records.append(
+                final_out["feat"][:, -1].detach().clone()
+            )
+
+        # Stack every recorded last-frame feature.
+        # Shape: (n, steps + 1, dim)
+        result["feat"] = torch.stack(
+            feature_records,
+            dim=1,
+        )
+
+        # Record every camera observation.
+        # Shape: (n, T + steps, 1, 16, 32)
+        result["frames"] = torch.stack(
+            frames,
+            dim=1,
+        )
+
+        # Record every speed observation.
+        # Shape: (n, T + steps)
+        result["speeds"] = torch.stack(
+            speeds,
+            dim=1,
+        )
+
+    return result
+

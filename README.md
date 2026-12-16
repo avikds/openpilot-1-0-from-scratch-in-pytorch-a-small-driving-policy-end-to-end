@@ -29,6 +29,7 @@ python scaffold.py
 - [x] **7.** laplace_nll
 - [x] **8.** pretrain_loss
 - [x] **9.** pretrain
+- [x] **10.** drive
 
 ---
 
