@@ -286,3 +286,271 @@ def kalman_smooth(gnss, accel, dt=0.2, gnss_std=0.8, accel_std=0.1, jerk_std=1.0
 
     return pos, vel, acc
 
+# Step 2 - plan_labels
+def plan_times(n=33, horizon=10.0):
+    """
+    Generate a quadratic time grid with finer spacing near the present.
+
+    Args:
+        n: Number of time points.
+        horizon: Total prediction horizon in seconds.
+
+    Returns:
+        A float32 tensor of shape (n,).
+    """
+    if not isinstance(n, int) or n < 2:
+        raise ValueError("n must be an integer greater than or equal to 2.")
+
+    if horizon <= 0:
+        raise ValueError("horizon must be positive.")
+
+    # Quadratic spacing gives higher temporal resolution near t = 0.
+    i = torch.arange(n, dtype=torch.float32)
+    return horizon * (i / (n - 1)).square()
+
+
+def plan_labels(pos, vel, acc, dt=0.2, horizon=10.0, n=33):
+    """
+    Construct future driving-plan labels in the vehicle's local frame.
+
+    Each plan contains six quantities:
+        1. x position (m), relative to the current vehicle position.
+        2. y position (m), relative to the current vehicle position.
+        3. Heading change (rad), relative to the current heading.
+        4. Speed (m/s).
+        5. Yaw rate (rad/s).
+        6. Longitudinal acceleration (m/s^2).
+
+    Future states are linearly interpolated onto the quadratic time grid.
+
+    Args:
+        pos: World-frame positions, shape (B, L, 2).
+        vel: World-frame velocities, shape (B, L, 2).
+        acc: World-frame accelerations, shape (B, L, 2).
+        dt: Time interval between consecutive frames.
+        horizon: Prediction horizon in seconds.
+        n: Number of future plan points.
+
+    Returns:
+        Tensor of shape (B, L - horizon/dt, n, 6).
+
+    Raises:
+        ValueError: If inputs have invalid shapes or the drive is
+                    too short to cover the prediction horizon.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs.
+    # ---------------------------------------------------------
+
+    if pos.ndim != 3 or vel.ndim != 3 or acc.ndim != 3:
+        raise ValueError("pos, vel, and acc must have shape (B, L, 2).")
+
+    if pos.shape != vel.shape or pos.shape != acc.shape:
+        raise ValueError("pos, vel, and acc must have matching shapes.")
+
+    if pos.shape[-1] != 2:
+        raise ValueError("The last dimension must contain two spatial axes.")
+
+    if not pos.is_floating_point():
+        raise ValueError("Input tensors must have floating-point dtype.")
+
+    if dt <= 0 or horizon <= 0:
+        raise ValueError("dt and horizon must be positive.")
+
+    # The horizon must correspond to an integer number of frames.
+    frame_count_float = horizon / dt
+    frame_count = round(frame_count_float)
+
+    if abs(frame_count_float - frame_count) > 1e-6:
+        raise ValueError("horizon must be an integer multiple of dt.")
+
+    if n < 2:
+        raise ValueError("n must be at least 2.")
+
+    B, L, _ = pos.shape
+
+    # We need one starting frame and enough subsequent frames
+    # to cover the complete prediction horizon.
+    num_anchors = L - frame_count
+
+    if num_anchors <= 0:
+        raise ValueError(
+            f"Drive is too short. At least {frame_count + 1} "
+            "frames are required."
+        )
+
+    # ---------------------------------------------------------
+    # 2. Generate the quadratic prediction time grid.
+    # ---------------------------------------------------------
+
+    times = plan_times(n, horizon).to(
+        device=pos.device,
+        dtype=pos.dtype,
+    )
+
+    # Convert prediction times into fractional frame indices.
+    frame_offsets = times / dt
+
+    # Identify the two neighboring frames for interpolation.
+    lower_offsets = torch.floor(frame_offsets).long()
+    lower_offsets = lower_offsets.clamp(max=frame_count)
+
+    upper_offsets = (lower_offsets + 1).clamp(max=frame_count)
+
+    # Interpolation weights.
+    alpha = (
+        frame_offsets - lower_offsets.to(frame_offsets.dtype)
+    ).view(1, 1, n, 1)
+
+    # ---------------------------------------------------------
+    # 3. Interpolate future positions, velocities, and
+    #    accelerations.
+    # ---------------------------------------------------------
+
+    # Valid starting frames for complete 10-second plans.
+    anchors = torch.arange(
+        num_anchors,
+        device=pos.device,
+    )
+
+    # Absolute frame indices for both interpolation endpoints.
+    lower_indices = anchors[:, None] + lower_offsets[None, :]
+    upper_indices = anchors[:, None] + upper_offsets[None, :]
+
+    # Interpolate positions.
+    p0 = pos[:, lower_indices, :]
+    p1 = pos[:, upper_indices, :]
+
+    future_pos = p0 + alpha * (p1 - p0)
+
+    # Interpolate velocities.
+    v0 = vel[:, lower_indices, :]
+    v1 = vel[:, upper_indices, :]
+
+    future_vel = v0 + alpha * (v1 - v0)
+
+    # Interpolate accelerations.
+    a0 = acc[:, lower_indices, :]
+    a1 = acc[:, upper_indices, :]
+
+    future_acc = a0 + alpha * (a1 - a0)
+
+    # ---------------------------------------------------------
+    # 4. Transform positions into the vehicle's local frame.
+    # ---------------------------------------------------------
+
+    # Current position and velocity at each anchor frame.
+    current_pos = pos[:, :num_anchors, :]
+    current_vel = vel[:, :num_anchors, :]
+
+    # Current vehicle heading in the world frame.
+    theta0 = torch.atan2(
+        current_vel[..., 1],
+        current_vel[..., 0],
+    )
+
+    cos_theta = torch.cos(theta0).unsqueeze(-1)
+    sin_theta = torch.sin(theta0).unsqueeze(-1)
+
+    # Position relative to the current vehicle location.
+    displacement = future_pos - current_pos.unsqueeze(2)
+
+    dx = displacement[..., 0]
+    dy = displacement[..., 1]
+
+    # Rotate world-frame displacement into the car's frame.
+    # Positive y points to the left of the vehicle.
+    local_x = cos_theta * dx + sin_theta * dy
+    local_y = -sin_theta * dx + cos_theta * dy
+
+    # ---------------------------------------------------------
+    # 5. Calculate relative heading change.
+    # ---------------------------------------------------------
+
+    # Heading at each interpolated future time.
+    future_heading = torch.atan2(
+        future_vel[..., 1],
+        future_vel[..., 0],
+    )
+
+    # Compute consecutive heading differences.
+    heading_diff = (
+        future_heading[..., 1:] - future_heading[..., :-1]
+    )
+
+    # Wrap angular differences into [-pi, pi].
+    heading_diff = torch.atan2(
+        torch.sin(heading_diff),
+        torch.cos(heading_diff),
+    )
+
+    # Unwrap heading changes to maintain continuity.
+    heading_change = torch.cat(
+        [
+            torch.zeros_like(future_heading[..., :1]),
+            torch.cumsum(heading_diff, dim=-1),
+        ],
+        dim=-1,
+    )
+
+    # ---------------------------------------------------------
+    # 6. Calculate speed, yaw rate, and longitudinal acceleration.
+    # ---------------------------------------------------------
+
+    vx = future_vel[..., 0]
+    vy = future_vel[..., 1]
+
+    ax = future_acc[..., 0]
+    ay = future_acc[..., 1]
+
+    # Vehicle speed.
+    speed = torch.linalg.vector_norm(
+        future_vel,
+        dim=-1,
+    )
+
+    speed_squared = vx.square() + vy.square()
+
+    eps = 1e-8
+
+    # Yaw rate:
+    # omega = (vx * ay - vy * ax) / (vx^2 + vy^2)
+    #
+    # This is the signed angular velocity of the vehicle.
+    yaw_rate_numerator = vx * ay - vy * ax
+
+    yaw_rate = torch.where(
+        speed_squared > eps,
+        yaw_rate_numerator / speed_squared.clamp_min(eps),
+        torch.zeros_like(speed_squared),
+    )
+
+    # Longitudinal acceleration:
+    # a_long = (vx * ax + vy * ay) / speed
+    longitudinal_acc = vx * ax + vy * ay
+
+    longitudinal_acc = torch.where(
+        speed > eps,
+        longitudinal_acc / speed.clamp_min(eps),
+        torch.zeros_like(speed),
+    )
+
+    # ---------------------------------------------------------
+    # 7. Assemble the final six-dimensional plan labels.
+    # ---------------------------------------------------------
+
+    plan = torch.stack(
+        [
+            local_x,
+            local_y,
+            heading_change,
+            speed,
+            yaw_rate,
+            longitudinal_acc,
+        ],
+        dim=-1,
+    )
+
+    return plan
+

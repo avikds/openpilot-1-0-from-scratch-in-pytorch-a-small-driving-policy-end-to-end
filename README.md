@@ -21,6 +21,7 @@ python scaffold.py
 ## Steps
 
 - [x] **1.** kalman_smooth
+- [x] **2.** plan_labels
 
 ---
 
