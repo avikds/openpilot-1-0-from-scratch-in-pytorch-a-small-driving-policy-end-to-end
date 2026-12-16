@@ -3481,3 +3481,346 @@ def td3_update(
         "actor": actor_loss_value,
     }
 
+# Step 13 - post_train
+def post_train(
+    policy,
+    roads,
+    rounds,
+    updates=1000,
+    batch_size=256,
+    steps=150,
+    action_noise=0.3,
+    actor_lr=0.0001,
+    critic_lr=0.001,
+    critic_warmup=500,
+    gamma=0.5,
+    generator=None,
+):
+    """
+    Post-train a pre-trained driving policy using TD3.
+
+    Only the action head of the driving policy is updated.
+    All other policy parameters remain frozen.
+
+    Each round:
+        1. Collect closed-loop driving rollouts.
+        2. Calculate rewards using delayed expert forecasts.
+        3. Construct state-action-reward transitions.
+        4. Append transitions to the replay buffer.
+        5. Perform TD3 updates using randomly sampled minibatches.
+
+    Args:
+        policy: Pre-trained DrivingPolicy.
+        roads: Simulator road configuration.
+        rounds: Number of data-collection rounds.
+        updates: Number of TD3 updates per round.
+        batch_size: Number of transitions per minibatch.
+        steps: Number of closed-loop driving steps.
+        action_noise: Gaussian exploration noise during driving.
+        actor_lr: Learning rate for the action head.
+        critic_lr: Learning rate for both critics.
+        critic_warmup: Number of initial critic-only updates.
+        gamma: Discount factor.
+        generator: Optional PyTorch random generator.
+
+    Returns:
+        Dictionary containing:
+            history: Mean reward for each driving round.
+            agent: Dictionary of TD3 networks and optimizers.
+            buffer: Replay buffer containing collected transitions.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate training configuration.
+    # ---------------------------------------------------------
+
+    if rounds < 0 or updates < 0:
+        raise ValueError("rounds and updates must be non-negative.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if steps <= 3:
+        raise ValueError("steps must be greater than 3.")
+
+    if critic_warmup < 0:
+        raise ValueError("critic_warmup must be non-negative.")
+
+    if actor_lr <= 0 or critic_lr <= 0:
+        raise ValueError("Learning rates must be positive.")
+
+    # ---------------------------------------------------------
+    # 2. Freeze the complete driving policy.
+    # ---------------------------------------------------------
+
+    for parameter in policy.parameters():
+        parameter.requires_grad_(False)
+
+    # Unfreeze only the action prediction head.
+    for parameter in policy.action_head.parameters():
+        parameter.requires_grad_(True)
+
+    # ---------------------------------------------------------
+    # 3. Initialize the TD3 agent.
+    # ---------------------------------------------------------
+
+    # The existing action head acts as the online actor.
+    actor = policy.action_head
+
+    # Create a target copy of the actor.
+    actor_targ = copy.deepcopy(actor)
+
+    # Initialize the two online critics.
+    q1 = Critic(policy.dim)
+    q2 = Critic(policy.dim)
+
+    # Create their corresponding target networks.
+    q1_targ = copy.deepcopy(q1)
+    q2_targ = copy.deepcopy(q2)
+
+    # Match the critics to the policy's device and dtype.
+    policy_parameter = next(policy.parameters())
+
+    q1 = q1.to(
+        device=policy_parameter.device,
+        dtype=policy_parameter.dtype,
+    )
+
+    q2 = q2.to(
+        device=policy_parameter.device,
+        dtype=policy_parameter.dtype,
+    )
+
+    q1_targ = q1_targ.to(
+        device=policy_parameter.device,
+        dtype=policy_parameter.dtype,
+    )
+
+    q2_targ = q2_targ.to(
+        device=policy_parameter.device,
+        dtype=policy_parameter.dtype,
+    )
+
+    # Keep all target-network parameters frozen.
+    for target_network in (
+        actor_targ,
+        q1_targ,
+        q2_targ,
+    ):
+        for parameter in target_network.parameters():
+            parameter.requires_grad_(False)
+
+    # ---------------------------------------------------------
+    # 4. Create optimizers.
+    # ---------------------------------------------------------
+
+    actor_opt = torch.optim.Adam(
+        actor.parameters(),
+        lr=actor_lr,
+    )
+
+    # One optimizer jointly updates both critics.
+    critic_opt = torch.optim.Adam(
+        list(q1.parameters()) + list(q2.parameters()),
+        lr=critic_lr,
+    )
+
+    # Assemble the agent dictionary.
+    agent = {
+        "actor": actor,
+        "actor_targ": actor_targ,
+        "q1": q1,
+        "q2": q2,
+        "q1_targ": q1_targ,
+        "q2_targ": q2_targ,
+        "actor_opt": actor_opt,
+        "critic_opt": critic_opt,
+    }
+
+    # ---------------------------------------------------------
+    # 5. Initialize the replay buffer and training history.
+    # ---------------------------------------------------------
+
+    # Each buffer entry stores flattened transitions.
+    buffer = {}
+
+    history = []
+
+    # Update counter shared across all rounds.
+    update_count = 0
+
+    # ---------------------------------------------------------
+    # 6. Collect experiences over multiple driving rounds.
+    # ---------------------------------------------------------
+
+    for round_idx in range(rounds):
+
+        # -----------------------------------------------------
+        # 6a. Run a closed-loop simulation.
+        # -----------------------------------------------------
+
+        log = drive(
+            policy,
+            roads,
+            steps=steps,
+            action_noise=action_noise,
+            generator=generator,
+            record=True,
+        )
+
+        # -----------------------------------------------------
+        # 6b. Calculate delayed-forecast rewards.
+        # -----------------------------------------------------
+
+        rewards = reward_terms(
+            log["acc_lat"],
+            log["acc_long"],
+            log["fc_lat"],
+            log["fc_long"],
+        )
+
+        # -----------------------------------------------------
+        # 6c. Reconstruct actions including exploration noise.
+        # -----------------------------------------------------
+
+        # The action stored in the replay buffer must match
+        # the action that was actually applied to the simulator.
+        actions = torch.stack(
+            [
+                log["cmd_lat"],
+                log["cmd_long"],
+            ],
+            dim=-1,
+        )
+
+        # -----------------------------------------------------
+        # 6d. Construct transitions.
+        # -----------------------------------------------------
+
+        # Rewards are unavailable for the first three steps.
+        #
+        # Therefore, transitions are collected from:
+        # t = 3, 4, ..., steps - 1.
+        #
+        # Current state:
+        #     feat[:, t]
+        #
+        # Current action:
+        #     actions[:, t]
+        #
+        # Reward:
+        #     rewards[:, t]
+        #
+        # Next state:
+        #     feat[:, t + 1]
+
+        transitions = {
+            "feat": log["feat"][:, 3:steps],
+            "action": actions[:, 3:steps],
+            "reward": rewards[:, 3:steps],
+            "next_feat": log["feat"][:, 4:steps + 1],
+            "done": log["reset"][:, 3:steps],
+            "prev_action": actions[:, 2:steps - 1],
+            "speed": log["speed"][:, 3:steps],
+        }
+
+        # -----------------------------------------------------
+        # 6e. Flatten road and temporal dimensions.
+        # -----------------------------------------------------
+
+        # Original shape:
+        #     (n, steps - 3, ...)
+        #
+        # Flattened shape:
+        #     (n * (steps - 3), ...)
+
+        flat_transitions = {
+            key: value.reshape(
+                -1,
+                *value.shape[2:],
+            ).detach()
+            for key, value in transitions.items()
+        }
+
+        # -----------------------------------------------------
+        # 6f. Append the new transitions to the replay buffer.
+        # -----------------------------------------------------
+
+        if not buffer:
+            buffer = flat_transitions
+        else:
+            for key in buffer:
+                buffer[key] = torch.cat(
+                    [
+                        buffer[key],
+                        flat_transitions[key],
+                    ],
+                    dim=0,
+                )
+
+        # -----------------------------------------------------
+        # 6g. Store the mean reward for this round.
+        # -----------------------------------------------------
+
+        round_reward = rewards[:, 3:].mean()
+
+        history.append(
+            float(round_reward.detach().item())
+        )
+
+        # -----------------------------------------------------
+        # 7. Perform TD3 updates using replay-buffer samples.
+        # -----------------------------------------------------
+
+        buffer_size = buffer["feat"].shape[0]
+
+        for _ in range(updates):
+
+            # -------------------------------------------------
+            # 7a. Sample random transition indices.
+            # -------------------------------------------------
+
+            idx = torch.randint(
+                0,
+                buffer_size,
+                (batch_size,),
+                generator=generator,
+            ).to(buffer["feat"].device)
+
+            # -------------------------------------------------
+            # 7b. Construct a minibatch.
+            # -------------------------------------------------
+
+            minibatch = {
+                key: value[idx]
+                for key, value in buffer.items()
+            }
+
+            # -------------------------------------------------
+            # 7c. Perform one TD3 update.
+            # -------------------------------------------------
+
+            td3_update(
+                agent,
+                minibatch,
+                step=update_count,
+                gamma=gamma,
+                generator=generator,
+                update_actor=(
+                    update_count >= critic_warmup
+                ),
+            )
+
+            # The counter continues across all rounds.
+            update_count += 1
+
+    # ---------------------------------------------------------
+    # 8. Return training results.
+    # ---------------------------------------------------------
+
+    return {
+        "history": history,
+        "agent": agent,
+        "buffer": buffer,
+    }
+
