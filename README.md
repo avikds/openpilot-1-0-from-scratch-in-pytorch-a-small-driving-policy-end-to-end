@@ -26,6 +26,7 @@ python scaffold.py
 - [x] **4.** FrameEncoder
 - [x] **5.** TemporalBlock
 - [x] **6.** DrivingPolicy
+- [x] **7.** laplace_nll
 
 ---
 

@@ -221,7 +221,7 @@
               
             </div>
           
-            <div class="part-reveal" style="opacity: 0.6">
+            <div class="part-reveal" style="opacity: 1">
               <h3 class="part-title">Part 3: Pre-training and the Closed Loop</h3>
               <p class="part-description">Train the policy by imitation and then let it drive. The pre-training loss is a weighted sum of all prediction losses: a Laplace negative log-likelihood for every continuous target (plan, lane lines, action), a cross-entropy for the lane line probabilities, masked where a segment has no lane label, and the Unvision reconstruction loss of 25 MSE. The action targets come from the plan with a lookahead time drawn at random. Then the trained policy drives on roads it has never seen, in closed loop: its action moves the car, the car&#39;s new view is its next input, a car that leaves its lane is reset, and the score is the model card&#39;s reset-adjusted lateral error. From the model card: the Laplace loss, the Unvision weights, the random lookahead and the reset adjustment of 3/26 m per reset. This project&#39;s own: the loss weights, the clipping range, the optimizer and the simulator. The LPIPS half of the Unvision loss needs a pre-trained VGG network, so it is left out.</p>
               

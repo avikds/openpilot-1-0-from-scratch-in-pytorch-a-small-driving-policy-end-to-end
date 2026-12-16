@@ -1544,3 +1544,122 @@ class DrivingPolicy(nn.Module):
             "feat": feat,
         }
 
+# Step 7 - laplace_nll
+def laplace_nll(y, mu, log_b, weight=None, log_b_range=(-5.0, 5.0)):
+    """
+    Calculate the negative log-likelihood of targets under
+    predicted Laplace distributions.
+
+    The element-wise loss is:
+
+        L = |y - mu| / b + log(b)
+
+    where:
+        y     = target values
+        mu    = predicted means
+        log_b = predicted logarithm of the Laplace scale
+        b     = exp(log_b)
+
+    Predicted log-scales are clamped to the specified range.
+
+    Args:
+        y: Target tensor.
+        mu: Predicted mean tensor, same shape as y.
+        log_b: Predicted log-scale tensor, same shape as y.
+        weight: Optional non-negative weights broadcastable to
+                the shape of the loss tensor.
+        log_b_range: Minimum and maximum allowed log-scale values.
+
+    Returns:
+        Scalar tensor containing the mean or weighted mean
+        negative log-likelihood.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs.
+    # ---------------------------------------------------------
+
+    if y.shape != mu.shape or y.shape != log_b.shape:
+        raise ValueError(
+            "y, mu, and log_b must have the same shape."
+        )
+
+    if not (y.is_floating_point()
+            and mu.is_floating_point()
+            and log_b.is_floating_point()):
+        raise TypeError(
+            "y, mu, and log_b must be floating-point tensors."
+        )
+
+    if len(log_b_range) != 2:
+        raise ValueError("log_b_range must contain two values.")
+
+    lower, upper = log_b_range
+
+    if lower > upper:
+        raise ValueError(
+            "The lower log-scale bound cannot exceed the upper bound."
+        )
+
+    # ---------------------------------------------------------
+    # 2. Clamp predicted log-scales.
+    # ---------------------------------------------------------
+
+    log_b = log_b.clamp(
+        min=lower,
+        max=upper,
+    )
+
+    # ---------------------------------------------------------
+    # 3. Calculate the element-wise Laplace negative
+    #    log-likelihood.
+    # ---------------------------------------------------------
+
+    # Laplace scale parameter.
+    # b = exp(log_b)
+    #
+    # Therefore:
+    # |y - mu| / b = |y - mu| * exp(-log_b)
+
+    loss = (
+        torch.abs(y - mu) * torch.exp(-log_b)
+        + log_b
+    )
+
+    # ---------------------------------------------------------
+    # 4. Calculate the ordinary mean loss when no weights
+    #    are provided.
+    # ---------------------------------------------------------
+
+    if weight is None:
+        return loss.mean()
+
+    # ---------------------------------------------------------
+    # 5. Calculate the weighted mean loss.
+    # ---------------------------------------------------------
+
+    # Move weights to the loss tensor's device and dtype.
+    weight = weight.to(
+        device=loss.device,
+        dtype=loss.dtype,
+    )
+
+    # Expand weights to match the complete loss shape.
+    # For example, (B, 1) can broadcast over (B, 6).
+    weight = torch.broadcast_to(
+        weight,
+        loss.shape,
+    )
+
+    # Weighted sum of element-wise losses.
+    weighted_loss = (weight * loss).sum()
+
+    # Sum of all element-wise weights.
+    weight_sum = weight.sum()
+
+    # Prevent division by zero when all weights are zero.
+    denominator = weight_sum.clamp_min(1e-8)
+
+    # Return the weighted mean.
+    return weighted_loss / denominator
+
