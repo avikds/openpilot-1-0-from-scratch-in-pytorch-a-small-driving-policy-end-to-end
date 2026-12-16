@@ -948,3 +948,235 @@ class FrameEncoder(nn.Module):
 
         return x
 
+# Step 5 - TemporalBlock
+import torch.nn.functional as F
+
+
+def frame_causal_mask(n_frames, per_frame):
+    """
+    Construct a frame-level causal attention mask.
+
+    Tokens are ordered frame by frame. Each frame contains
+    `per_frame` consecutive tokens.
+
+    A token belonging to frame i can attend to tokens belonging
+    to frame j if and only if j <= i.
+
+    Args:
+        n_frames: Number of frames.
+        per_frame: Number of tokens per frame.
+
+    Returns:
+        Boolean tensor of shape (N, N), where
+        N = n_frames * per_frame.
+
+        True indicates that attention is allowed.
+        False indicates that attention is blocked.
+    """
+
+    if not isinstance(n_frames, int) or n_frames <= 0:
+        raise ValueError("n_frames must be a positive integer.")
+
+    if not isinstance(per_frame, int) or per_frame <= 0:
+        raise ValueError("per_frame must be a positive integer.")
+
+    # Assign each token its corresponding frame index.
+    #
+    # Example:
+    # n_frames = 3, per_frame = 2
+    # frame_ids = [0, 0, 1, 1, 2, 2]
+    frame_ids = torch.arange(n_frames).repeat_interleave(per_frame)
+
+    # Row i represents the query token's frame.
+    # Column j represents the key token's frame.
+    #
+    # Attention is permitted when the key token's frame
+    # is not later than the query token's frame.
+    mask = frame_ids.unsqueeze(0) <= frame_ids.unsqueeze(1)
+
+    return mask
+
+
+class TemporalBlock(nn.Module):
+    """
+    Pre-norm causal transformer block.
+
+    The block consists of:
+        1. LayerNorm followed by multi-head self-attention.
+        2. A residual connection.
+        3. LayerNorm followed by a two-layer MLP.
+        4. Another residual connection.
+
+    Attention is causal at the frame level, allowing tokens to
+    attend to their own frame and all preceding frames.
+
+    Input:
+        x: Tensor of shape (B, N, dim).
+
+    Output:
+        Tensor of shape (B, N, dim).
+    """
+
+    def __init__(self, dim, n_heads):
+        super().__init__()
+
+        if dim <= 0:
+            raise ValueError("dim must be positive.")
+
+        if n_heads <= 0:
+            raise ValueError("n_heads must be positive.")
+
+        if dim % n_heads != 0:
+            raise ValueError("dim must be divisible by n_heads.")
+
+        # Store the transformer configuration.
+        self.dim = dim
+        self.n_heads = n_heads
+
+        # Dimension of each individual attention head.
+        self.head_dim = dim // n_heads
+
+        # 1. First pre-attention normalization.
+        self.norm1 = nn.LayerNorm(dim)
+
+        # 2. Combined query, key, and value projection.
+        self.qkv = nn.Linear(dim, 3 * dim)
+
+        # 3. Output projection following multi-head attention.
+        self.proj = nn.Linear(dim, dim)
+
+        # 4. Second pre-MLP normalization.
+        self.norm2 = nn.LayerNorm(dim)
+
+        # 5. First MLP projection.
+        self.fc1 = nn.Linear(dim, 2 * dim)
+
+        # 6. Second MLP projection.
+        self.fc2 = nn.Linear(2 * dim, dim)
+
+    def forward(self, x, per_frame=1):
+        """
+        Apply frame-causal multi-head attention and a residual MLP.
+
+        Args:
+            x: Input tokens of shape (B, N, dim).
+            per_frame: Number of consecutive tokens belonging
+                       to each frame.
+
+        Returns:
+            Output tokens of shape (B, N, dim).
+        """
+
+        # -----------------------------------------------------
+        # 1. Validate the input.
+        # -----------------------------------------------------
+
+        if x.ndim != 3:
+            raise ValueError("x must have shape (B, N, dim).")
+
+        B, N, D = x.shape
+
+        if D != self.dim:
+            raise ValueError(
+                f"Expected embedding dimension {self.dim}, got {D}."
+            )
+
+        if N == 0:
+            raise ValueError("The token sequence must not be empty.")
+
+        if not isinstance(per_frame, int) or per_frame <= 0:
+            raise ValueError("per_frame must be a positive integer.")
+
+        if N % per_frame != 0:
+            raise ValueError(
+                "The number of tokens must be divisible by per_frame."
+            )
+
+        # Number of frames represented by the token sequence.
+        n_frames = N // per_frame
+
+        # -----------------------------------------------------
+        # 2. Multi-head causal self-attention.
+        # -----------------------------------------------------
+
+        # Pre-normalize and generate queries, keys, and values.
+        #
+        # qkv shape: (B, N, 3 * dim)
+        qkv = self.qkv(self.norm1(x))
+
+        # Split into query, key, and value tensors.
+        q, k, v = qkv.chunk(3, dim=-1)
+
+        # Separate the attention heads.
+        #
+        # Each tensor changes from:
+        # (B, N, dim) -> (B, n_heads, N, head_dim)
+        q = q.reshape(
+            B, N, self.n_heads, self.head_dim
+        ).transpose(1, 2)
+
+        k = k.reshape(
+            B, N, self.n_heads, self.head_dim
+        ).transpose(1, 2)
+
+        v = v.reshape(
+            B, N, self.n_heads, self.head_dim
+        ).transpose(1, 2)
+
+        # Calculate scaled dot-product attention scores.
+        #
+        # scores shape: (B, n_heads, N, N)
+        scores = torch.matmul(
+            q,
+            k.transpose(-2, -1),
+        ) * (self.head_dim ** -0.5)
+
+        # Construct the frame-level causal mask.
+        # Move it to the same device as the input tensor.
+        mask = frame_causal_mask(
+            n_frames,
+            per_frame,
+        ).to(device=x.device)
+
+        # Block attention to future frames by assigning
+        # negative infinity to their attention scores.
+        scores = scores.masked_fill(
+            ~mask.unsqueeze(0).unsqueeze(0),
+            float("-inf"),
+        )
+
+        # Normalize attention scores across the key dimension.
+        attention = torch.softmax(scores, dim=-1)
+
+        # Calculate the weighted sum of value vectors.
+        #
+        # Shape: (B, n_heads, N, head_dim)
+        out = torch.matmul(attention, v)
+
+        # Combine the attention heads.
+        #
+        # Shape: (B, N, dim)
+        out = out.transpose(1, 2).contiguous().reshape(
+            B, N, self.dim
+        )
+
+        # Apply the output projection and residual connection.
+        x = x + self.proj(out)
+
+        # -----------------------------------------------------
+        # 3. Feed-forward MLP with residual connection.
+        # -----------------------------------------------------
+
+        # Apply the second normalization, two-layer MLP,
+        # and GELU activation.
+        mlp_out = self.fc2(
+            F.gelu(
+                self.fc1(self.norm2(x))
+            )
+        )
+
+        # Second residual connection.
+        x = x + mlp_out
+
+        return x
+

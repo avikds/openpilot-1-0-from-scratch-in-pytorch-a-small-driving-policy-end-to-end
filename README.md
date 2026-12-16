@@ -24,6 +24,7 @@ python scaffold.py
 - [x] **2.** plan_labels
 - [x] **3.** plan_to_action
 - [x] **4.** FrameEncoder
+- [x] **5.** TemporalBlock
 
 ---
 
