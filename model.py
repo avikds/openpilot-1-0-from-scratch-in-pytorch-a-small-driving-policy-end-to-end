@@ -1903,3 +1903,507 @@ def pretrain_loss(out, batch, weights=None):
 
     return total, parts
 
+# Step 9 - pretrain
+import math
+
+
+def window_batch(data, n_idx, k_idx, n_frames=10):
+    """
+    Extract consecutive training windows from recorded drives.
+
+    For each selected drive n and ending frame k, the window
+    contains frames:
+
+        k - n_frames + 1, ..., k
+
+    Frames are returned in chronological order.
+
+    Args:
+        data: Dictionary containing recorded frames, speeds,
+              and optional training labels.
+        n_idx: Long tensor of shape (B,), containing drive indices.
+        k_idx: Long tensor of shape (B,), containing ending frame indices.
+        n_frames: Number of consecutive frames per window.
+
+    Returns:
+        Dictionary containing:
+            frames:       (B, T, 1, 16, 32)
+            speed:        (B, T)
+            plan:         (B, T, 33, 6), if available
+            lane:         (B, T, 2, 6), if available
+            lane_present: (B, T, 2), if available
+            has_lane:     (B, T), if available
+            lookahead:    (B, 2), if available
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs.
+    # ---------------------------------------------------------
+
+    if n_frames <= 0:
+        raise ValueError("n_frames must be positive.")
+
+    if "frames" not in data or "speed" not in data:
+        raise ValueError("data must contain frames and speed.")
+
+    frames = data["frames"]
+    speed = data["speed"]
+
+    if frames.ndim != 5:
+        raise ValueError(
+            "data['frames'] must have shape (N, L, 1, 16, 32)."
+        )
+
+    if speed.ndim != 2:
+        raise ValueError(
+            "data['speed'] must have shape (N, L)."
+        )
+
+    N, L = speed.shape
+
+    if frames.shape[:2] != (N, L):
+        raise ValueError("frames and speed must share their first two dimensions.")
+
+    if n_idx.ndim != 1 or k_idx.ndim != 1:
+        raise ValueError("n_idx and k_idx must be one-dimensional.")
+
+    if n_idx.shape != k_idx.shape:
+        raise ValueError("n_idx and k_idx must have matching shapes.")
+
+    # Move indices to the data device.
+    device = frames.device
+
+    n_idx = n_idx.to(device=device, dtype=torch.long)
+    k_idx = k_idx.to(device=device, dtype=torch.long)
+
+    B = n_idx.shape[0]
+
+    if torch.any(n_idx < 0) or torch.any(n_idx >= N):
+        raise ValueError("Drive indices are out of range.")
+
+    if torch.any(k_idx < n_frames - 1) or torch.any(k_idx >= L):
+        raise ValueError("Window-ending frame indices are out of range.")
+
+    # ---------------------------------------------------------
+    # 2. Construct chronological window indices.
+    # ---------------------------------------------------------
+
+    # Relative frame positions:
+    # [0, 1, ..., n_frames - 1]
+    offsets = torch.arange(
+        n_frames,
+        device=device,
+    )
+
+    # Each window starts at k - n_frames + 1.
+    #
+    # Resulting shape: (B, T).
+    frame_idx = (
+        k_idx.unsqueeze(1)
+        - n_frames
+        + 1
+        + offsets.unsqueeze(0)
+    )
+
+    # Broadcast drive indices across the temporal dimension.
+    drive_idx = n_idx.unsqueeze(1)
+
+    # ---------------------------------------------------------
+    # 3. Extract camera frames and speeds.
+    # ---------------------------------------------------------
+
+    batch = {
+        "frames": frames[drive_idx, frame_idx],
+        "speed": speed[drive_idx, frame_idx],
+    }
+
+    # ---------------------------------------------------------
+    # 4. Extract optional per-frame training labels.
+    # ---------------------------------------------------------
+
+    if "plan" in data:
+        batch["plan"] = data["plan"][drive_idx, frame_idx]
+
+    if "lane" in data:
+        batch["lane"] = data["lane"][drive_idx, frame_idx]
+
+    # ---------------------------------------------------------
+    # 5. Repeat drive-level lane metadata for every frame.
+    # ---------------------------------------------------------
+
+    if "lane_present" in data:
+        selected = data["lane_present"][n_idx]
+
+        batch["lane_present"] = selected.unsqueeze(1).expand(
+            B,
+            n_frames,
+            selected.shape[-1],
+        )
+
+    if "has_lane" in data:
+        selected = data["has_lane"][n_idx]
+
+        batch["has_lane"] = selected.unsqueeze(1).expand(
+            B,
+            n_frames,
+        )
+
+    # ---------------------------------------------------------
+    # 6. Extract optional drive-level lookahead values.
+    # ---------------------------------------------------------
+
+    if "lookahead" in data:
+        batch["lookahead"] = data["lookahead"][n_idx]
+
+    return batch
+
+
+def sample_windows(data, batch_size, n_frames, generator=None):
+    """
+    Randomly sample drives and valid ending frames.
+
+    Drives are sampled uniformly. For each selected drive,
+    the ending frame is sampled uniformly from:
+
+        n_frames - 1, ..., K - 1
+
+    K is the number of available plan frames when plan labels
+    exist, otherwise it is the number of recorded frames.
+
+    Args:
+        data: Recorded-drive dictionary.
+        batch_size: Number of windows to sample.
+        n_frames: Number of frames in each window.
+        generator: Optional PyTorch random number generator.
+
+    Returns:
+        n_idx: Long tensor of shape (B,) containing drive indices.
+        k_idx: Long tensor of shape (B,) containing ending frame indices.
+    """
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if n_frames <= 0:
+        raise ValueError("n_frames must be positive.")
+
+    # Number of recorded drives.
+    N = data["frames"].shape[0]
+
+    # Available ending frames.
+    # Plan labels may cover fewer frames than the original recording.
+    if "plan" in data:
+        K = data["plan"].shape[1]
+    else:
+        K = data["frames"].shape[1]
+
+    if N <= 0:
+        raise ValueError("No recorded drives are available.")
+
+    if K < n_frames:
+        raise ValueError(
+            "Not enough available frames to construct a training window."
+        )
+
+    # Sample drives uniformly.
+    n_idx = torch.randint(
+        low=0,
+        high=N,
+        size=(batch_size,),
+        generator=generator,
+    )
+
+    # Sample valid ending frames uniformly.
+    k_idx = torch.randint(
+        low=n_frames - 1,
+        high=K,
+        size=(batch_size,),
+        generator=generator,
+    )
+
+    return n_idx, k_idx
+
+
+def actions_for(plan, lookahead):
+    """
+    Generate action targets for every frame's future plan.
+
+    Each frame has its own predicted future trajectory, but all
+    frames belonging to the same drive window share the same
+    steering and acceleration lookahead times.
+
+    Args:
+        plan: Tensor of shape (B, T, 33, 6).
+        lookahead: Tensor of shape (B, 2), containing:
+                   column 0: steering lookahead time.
+                   column 1: acceleration lookahead time.
+
+    Returns:
+        Action targets of shape (B, T, 2), containing:
+            column 0: lateral acceleration.
+            column 1: longitudinal acceleration.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs.
+    # ---------------------------------------------------------
+
+    if plan.ndim != 4 or plan.shape[-1] != 6:
+        raise ValueError(
+            "plan must have shape (B, T, n_plan, 6)."
+        )
+
+    B, T, n_plan, _ = plan.shape
+
+    if lookahead.shape != (B, 2):
+        raise ValueError(
+            "lookahead must have shape (B, 2)."
+        )
+
+    if T == 0:
+        raise ValueError("The temporal dimension must not be empty.")
+
+    # ---------------------------------------------------------
+    # 2. Flatten the batch and temporal dimensions.
+    # ---------------------------------------------------------
+
+    # Each frame's plan is treated as an independent plan.
+    #
+    # (B, T, n_plan, 6) -> (B*T, n_plan, 6)
+    flat_plan = plan.reshape(
+        B * T,
+        n_plan,
+        6,
+    )
+
+    # Repeat each drive's lookahead times for all its frames.
+    #
+    # (B, 2) -> (B, T, 2) -> (B*T, 2)
+    flat_lookahead = lookahead.to(
+        device=plan.device,
+        dtype=plan.dtype,
+    ).unsqueeze(1).expand(
+        B,
+        T,
+        2,
+    ).reshape(
+        B * T,
+        2,
+    )
+
+    # ---------------------------------------------------------
+    # 3. Convert plans into action targets.
+    # ---------------------------------------------------------
+
+    actions = plan_to_action(
+        flat_plan,
+        flat_lookahead[:, 0],
+        flat_lookahead[:, 1],
+    )
+
+    # Restore batch and temporal dimensions.
+    return actions.reshape(B, T, 2)
+
+
+def pretrain(
+    policy,
+    data,
+    steps,
+    batch_size=32,
+    lr=0.003,
+    lookahead=(0.1, 1.0),
+    weights=None,
+    generator=None,
+):
+    """
+    Train the driving policy through imitation learning.
+
+    Training procedure:
+        1. Initialize AdamW optimizer.
+        2. Apply cosine learning-rate decay.
+        3. Sample random windows from recorded drives.
+        4. Extract training batches.
+        5. Draw random steering and acceleration lookahead times.
+        6. Generate action targets from future plans.
+        7. Run the driving policy.
+        8. Calculate the weighted pre-training loss.
+        9. Backpropagate and clip gradient norms.
+       10. Update policy parameters.
+
+    Args:
+        policy: DrivingPolicy model.
+        data: Recorded-drive dataset.
+        steps: Number of training iterations.
+        batch_size: Number of windows per iteration.
+        lr: Initial learning rate.
+        lookahead: (minimum, maximum) random lookahead times.
+        weights: Optional pre-training loss weights.
+        generator: Optional PyTorch random number generator.
+
+    Returns:
+        List of scalar training losses as Python floats.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate training configuration.
+    # ---------------------------------------------------------
+
+    if steps < 0:
+        raise ValueError("steps cannot be negative.")
+
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+
+    if lr <= 0:
+        raise ValueError("lr must be positive.")
+
+    if len(lookahead) != 2:
+        raise ValueError("lookahead must contain (lo, hi).")
+
+    lo, hi = lookahead
+
+    if lo <= 0 or hi < lo:
+        raise ValueError(
+            "Lookahead bounds must satisfy 0 < lo <= hi."
+        )
+
+    if "plan" not in data:
+        raise ValueError(
+            "Recorded data must contain plan labels for imitation training."
+        )
+
+    # ---------------------------------------------------------
+    # 2. Initialize the AdamW optimizer.
+    # ---------------------------------------------------------
+
+    optimizer = torch.optim.AdamW(
+        policy.parameters(),
+        lr=lr,
+        weight_decay=0.01,
+    )
+
+    # Enable training mode.
+    policy.train()
+
+    # Store one scalar loss per training iteration.
+    losses = []
+
+    device = data["frames"].device
+    dtype = data["frames"].dtype
+
+    # ---------------------------------------------------------
+    # 3. Imitation-learning training loop.
+    # ---------------------------------------------------------
+
+    for s in range(steps):
+
+        # -----------------------------------------------------
+        # 3a. Cosine learning-rate schedule.
+        # -----------------------------------------------------
+
+        # Smoothly reduce the learning rate from lr to 0.1 * lr.
+        #
+        # lr_s = lr * (
+        #     0.1 + 0.9 * 0.5 * (1 + cos(pi * s / steps))
+        # )
+
+        current_lr = lr * (
+            0.1
+            + 0.9 * 0.5 * (
+                1.0 + math.cos(math.pi * s / steps)
+            )
+        )
+
+        # Update every optimizer parameter group.
+        for group in optimizer.param_groups:
+            group["lr"] = current_lr
+
+        # -----------------------------------------------------
+        # 3b. Sample training windows.
+        # -----------------------------------------------------
+
+        n_idx, k_idx = sample_windows(
+            data,
+            batch_size,
+            policy.n_frames,
+            generator=generator,
+        )
+
+        batch = window_batch(
+            data,
+            n_idx,
+            k_idx,
+            n_frames=policy.n_frames,
+        )
+
+        # -----------------------------------------------------
+        # 3c. Draw random lookahead times.
+        # -----------------------------------------------------
+
+        # One steering and one acceleration lookahead time
+        # are sampled independently for each drive window.
+        random_values = torch.rand(
+            batch_size,
+            2,
+            generator=generator,
+        ).to(
+            device=device,
+            dtype=dtype,
+        )
+
+        look = lo + (hi - lo) * random_values
+
+        # -----------------------------------------------------
+        # 3d. Generate action targets from the plan labels.
+        # -----------------------------------------------------
+
+        batch["action"] = actions_for(
+            batch["plan"],
+            look,
+        )
+
+        # -----------------------------------------------------
+        # 3e. Forward pass through the driving policy.
+        # -----------------------------------------------------
+
+        optimizer.zero_grad(set_to_none=True)
+
+        out = policy(
+            batch["frames"],
+            look,
+            batch["speed"],
+        )
+
+        # -----------------------------------------------------
+        # 3f. Calculate the weighted pre-training loss.
+        # -----------------------------------------------------
+
+        loss, parts = pretrain_loss(
+            out,
+            batch,
+            weights=weights,
+        )
+
+        # -----------------------------------------------------
+        # 3g. Backpropagation.
+        # -----------------------------------------------------
+
+        loss.backward()
+
+        # Clip the global gradient norm to 1.0 for stability.
+        torch.nn.utils.clip_grad_norm_(
+            policy.parameters(),
+            max_norm=1.0,
+        )
+
+        # -----------------------------------------------------
+        # 3h. Update model parameters.
+        # -----------------------------------------------------
+
+        optimizer.step()
+
+        # Record the loss as a Python float.
+        losses.append(float(loss.detach().item()))
+
+    return losses
+

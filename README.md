@@ -28,6 +28,7 @@ python scaffold.py
 - [x] **6.** DrivingPolicy
 - [x] **7.** laplace_nll
 - [x] **8.** pretrain_loss
+- [x] **9.** pretrain
 
 ---
 
