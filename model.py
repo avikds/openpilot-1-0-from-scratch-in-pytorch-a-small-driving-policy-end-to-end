@@ -1663,3 +1663,243 @@ def laplace_nll(y, mu, log_b, weight=None, log_b_range=(-5.0, 5.0)):
     # Return the weighted mean.
     return weighted_loss / denominator
 
+# Step 8 - pretrain_loss
+def pretrain_loss(out, batch, weights=None):
+    """
+    Compute the weighted pre-training objective for the driving policy.
+
+    Loss components:
+        1. Plan: Laplace negative log-likelihood.
+        2. Lane: Masked Laplace negative log-likelihood.
+        3. Lane probability: Masked binary cross-entropy with logits.
+        4. Action: Laplace negative log-likelihood.
+        5. Unvision: 25 times the reconstruction mean squared error.
+
+    Lane geometry is supervised only when both the segment has
+    lane labels and the corresponding lane line is present.
+
+    Lane-presence classification is supervised whenever the segment
+    has lane labels, including when an individual line is absent.
+
+    Terms with zero weight are skipped entirely, including access
+    to their corresponding batch targets.
+
+    Args:
+        out: Dictionary of predictions from DrivingPolicy.
+        batch: Dictionary of training targets.
+        weights: Optional dictionary overriding default loss weights.
+
+    Returns:
+        total:
+            Scalar tensor containing the weighted sum of losses.
+
+        parts:
+            Dictionary of computed, unweighted loss values as floats.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Initialize default loss weights.
+    # ---------------------------------------------------------
+
+    loss_weights = {
+        "plan": 1.0,
+        "lane": 1.0,
+        "lane_prob": 1.0,
+        "action": 1.0,
+        "unvision": 1.0,
+    }
+
+    if weights is not None:
+        loss_weights.update(weights)
+
+    # Store individual unweighted loss values.
+    parts = {}
+
+    # Initialize lazily rather than depending on out["feat"].
+    # This also supports standalone prediction dictionaries.
+    total = None
+
+    # ---------------------------------------------------------
+    # 2. Plan prediction loss.
+    # ---------------------------------------------------------
+
+    if loss_weights["plan"] != 0:
+        plan_loss = laplace_nll(
+            batch["plan"],
+            out["plan_mu"],
+            out["plan_log_b"],
+        )
+
+        parts["plan"] = float(plan_loss.detach().item())
+
+        total = loss_weights["plan"] * plan_loss
+
+    # ---------------------------------------------------------
+    # 3. Lane geometry loss.
+    # ---------------------------------------------------------
+
+    if loss_weights["lane"] != 0:
+
+        # Convert masks to the prediction device and dtype.
+        has_lane = batch["has_lane"].to(
+            device=out["lane_mu"].device,
+            dtype=out["lane_mu"].dtype,
+        )
+
+        lane_present = batch["lane_present"].to(
+            device=out["lane_mu"].device,
+            dtype=out["lane_mu"].dtype,
+        )
+
+        # Both conditions must hold for a valid geometric target:
+        #   has_lane: the segment contains lane labels.
+        #   lane_present: the individual lane line exists.
+        #
+        # Shape: (..., 2, 1), broadcasting across six distances.
+
+        lane_weight = (
+            has_lane.unsqueeze(-1) * lane_present
+        ).unsqueeze(-1)
+
+        lane_loss = laplace_nll(
+            batch["lane"],
+            out["lane_mu"],
+            out["lane_log_b"],
+            weight=lane_weight,
+        )
+
+        parts["lane"] = float(lane_loss.detach().item())
+
+        weighted_lane_loss = loss_weights["lane"] * lane_loss
+
+        if total is None:
+            total = weighted_lane_loss
+        else:
+            total = total + weighted_lane_loss
+
+    # ---------------------------------------------------------
+    # 4. Lane-presence probability loss.
+    # ---------------------------------------------------------
+
+    if loss_weights["lane_prob"] != 0:
+
+        # Convert targets to the same device and dtype as logits.
+        lane_targets = batch["lane_present"].to(
+            device=out["lane_logit"].device,
+            dtype=out["lane_logit"].dtype,
+        )
+
+        has_lane_mask = batch["has_lane"].to(
+            device=out["lane_logit"].device,
+            dtype=out["lane_logit"].dtype,
+        )
+
+        # Calculate unreduced binary cross-entropy.
+        # One classification loss per lane line.
+        lane_prob_elementwise = F.binary_cross_entropy_with_logits(
+            out["lane_logit"],
+            lane_targets,
+            reduction="none",
+        )
+
+        # Expand the segment mask across both lane lines.
+        # This ensures that the denominator counts valid
+        # lane-line labels rather than just valid segments.
+        lane_prob_weight = has_lane_mask.unsqueeze(-1).expand_as(
+            lane_prob_elementwise
+        )
+
+        # Weighted mean over valid lane-presence labels.
+        lane_prob_loss = (
+            (lane_prob_elementwise * lane_prob_weight).sum()
+            / lane_prob_weight.sum().clamp_min(1e-8)
+        )
+
+        parts["lane_prob"] = float(
+            lane_prob_loss.detach().item()
+        )
+
+        weighted_lane_prob_loss = (
+            loss_weights["lane_prob"] * lane_prob_loss
+        )
+
+        if total is None:
+            total = weighted_lane_prob_loss
+        else:
+            total = total + weighted_lane_prob_loss
+
+    # ---------------------------------------------------------
+    # 5. Action prediction loss.
+    # ---------------------------------------------------------
+
+    if loss_weights["action"] != 0:
+
+        action_loss = laplace_nll(
+            batch["action"],
+            out["action_mu"],
+            out["action_log_b"],
+        )
+
+        parts["action"] = float(action_loss.detach().item())
+
+        weighted_action_loss = loss_weights["action"] * action_loss
+
+        if total is None:
+            total = weighted_action_loss
+        else:
+            total = total + weighted_action_loss
+
+    # ---------------------------------------------------------
+    # 6. Unvision reconstruction loss.
+    # ---------------------------------------------------------
+
+    if loss_weights["unvision"] != 0:
+
+        # Reconstruction objective: 25 times pixel-wise MSE.
+        unvision_loss = 25.0 * F.mse_loss(
+            out["recon"],
+            batch["frames"],
+        )
+
+        parts["unvision"] = float(
+            unvision_loss.detach().item()
+        )
+
+        weighted_unvision_loss = (
+            loss_weights["unvision"] * unvision_loss
+        )
+
+        if total is None:
+            total = weighted_unvision_loss
+        else:
+            total = total + weighted_unvision_loss
+
+    # ---------------------------------------------------------
+    # 7. Handle the case where every loss is disabled.
+    # ---------------------------------------------------------
+
+    if total is None:
+        # Return a differentiable zero without requiring a
+        # particular output key such as "feat".
+        reference = next(
+            (
+                value
+                for value in out.values()
+                if isinstance(value, torch.Tensor)
+            ),
+            None,
+        )
+
+        if reference is None:
+            raise ValueError(
+                "out must contain at least one tensor."
+            )
+
+        total = reference.sum() * 0.0
+
+    # ---------------------------------------------------------
+    # 8. Return total loss and individual loss components.
+    # ---------------------------------------------------------
+
+    return total, parts
+
