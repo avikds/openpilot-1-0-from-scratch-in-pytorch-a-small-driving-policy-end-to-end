@@ -30,6 +30,7 @@ python scaffold.py
 - [x] **8.** pretrain_loss
 - [x] **9.** pretrain
 - [x] **10.** drive
+- [x] **11.** reward_terms
 
 ---
 

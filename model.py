@@ -2849,3 +2849,221 @@ def drive(
 
     return result
 
+# Step 11 - reward_terms
+def reward_terms(acc_lat, acc_long, fc_lat, fc_long, delay=3):
+    """
+    Calculate the post-training reward using delayed expert forecasts.
+
+    For each time step t >= delay:
+
+        e_lat  = |acc_lat[t]  - fc_lat[t - delay]|
+        e_long = |acc_long[t] - fc_long[t - delay]|
+
+        reward = max(0, 3 - e_lat - e_long)
+
+    For the first `delay` steps, no reference forecast is available,
+    so the reward is NaN.
+
+    Args:
+        acc_lat: Actual lateral accelerations, shape (n, T).
+        acc_long: Actual longitudinal accelerations, shape (n, T).
+        fc_lat: Expert lateral forecasts, shape (n, T).
+        fc_long: Expert longitudinal forecasts, shape (n, T).
+        delay: Number of time steps by which the forecast is delayed.
+
+    Returns:
+        Reward tensor of shape (n, T).
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs.
+    # ---------------------------------------------------------
+
+    if not (
+        acc_lat.shape
+        == acc_long.shape
+        == fc_lat.shape
+        == fc_long.shape
+    ):
+        raise ValueError(
+            "All acceleration and forecast tensors must have matching shapes."
+        )
+
+    if acc_lat.ndim != 2:
+        raise ValueError(
+            "All inputs must have shape (n, T)."
+        )
+
+    if not isinstance(delay, int) or delay < 0:
+        raise ValueError("delay must be a non-negative integer.")
+
+    if delay == 0:
+        if acc_lat.device != acc_long.device or acc_lat.device != fc_lat.device or acc_lat.device != fc_long.device:
+            raise ValueError("All inputs must be on the same device.")
+
+    else:
+        if not (
+            acc_lat.device == acc_long.device
+            == fc_lat.device == fc_long.device
+        ):
+            raise ValueError("All inputs must be on the same device.")
+
+    # ---------------------------------------------------------
+    # 2. Initialize rewards with NaN.
+    # ---------------------------------------------------------
+
+    # The first `delay` steps do not have a corresponding
+    # earlier expert forecast.
+    reward = torch.full_like(
+        acc_lat,
+        float("nan"),
+    )
+
+    # ---------------------------------------------------------
+    # 3. Calculate rewards where a reference forecast exists.
+    # ---------------------------------------------------------
+
+    T = acc_lat.shape[1]
+
+    if delay < T:
+
+        # Actual accelerations at time t.
+        actual_lat = acc_lat[:, delay:]
+        actual_long = acc_long[:, delay:]
+
+        # Expert forecasts from time t - delay.
+        reference_lat = fc_lat[:, :T - delay]
+        reference_long = fc_long[:, :T - delay]
+
+        # Absolute lateral and longitudinal tracking errors.
+        e_lat = torch.abs(
+            actual_lat - reference_lat
+        )
+
+        e_long = torch.abs(
+            actual_long - reference_long
+        )
+
+        # Reward:
+        # r = max(0, 3 - e_lat - e_long)
+        #
+        # Clamp the reward to a minimum of zero.
+        valid_reward = torch.clamp(
+            3.0 - e_lat - e_long,
+            min=0.0,
+        )
+
+        reward[:, delay:] = valid_reward
+
+    return reward
+
+
+def smoothness_cost(
+    cmd_lat,
+    cmd_long,
+    prev_lat,
+    prev_long,
+    speed,
+    dt=0.2,
+):
+    """
+    Calculate the element-wise driving smoothness penalty.
+
+    The penalty combines:
+        1. Lateral jerk penalty.
+        2. Longitudinal jerk penalty.
+        3. Curvature-rate penalty.
+
+    Mathematical definition:
+
+        j_lat  = (cmd_lat - prev_lat) / dt
+        j_long = (cmd_long - prev_long) / dt
+
+        kappa_dot =
+            (cmd_lat - prev_lat) /
+            (max(speed, 3)^2 * dt)
+
+        cost =
+            0.15 * j_lat^2
+          + 0.05 * j_long^2
+          + 20 * kappa_dot^2
+
+    Args:
+        cmd_lat: Current lateral acceleration command.
+        cmd_long: Current longitudinal acceleration command.
+        prev_lat: Previous lateral acceleration command.
+        prev_long: Previous longitudinal acceleration command.
+        speed: Vehicle speed.
+        dt: Time interval between commands, in seconds.
+
+    Returns:
+        Element-wise smoothness cost tensor with the same shape
+        as the input tensors.
+    """
+
+    # ---------------------------------------------------------
+    # 1. Validate inputs.
+    # ---------------------------------------------------------
+
+    if not (
+        cmd_lat.shape
+        == cmd_long.shape
+        == prev_lat.shape
+        == prev_long.shape
+        == speed.shape
+    ):
+        raise ValueError(
+            "All inputs must have matching shapes."
+        )
+
+    if not (
+        cmd_lat.device == cmd_long.device
+        == prev_lat.device == prev_long.device
+        == speed.device
+    ):
+        raise ValueError(
+            "All inputs must be on the same device."
+        )
+
+    if dt <= 0:
+        raise ValueError("dt must be positive.")
+
+    # ---------------------------------------------------------
+    # 2. Calculate lateral and longitudinal jerk.
+    # ---------------------------------------------------------
+
+    j_lat = (
+        cmd_lat - prev_lat
+    ) / dt
+
+    j_long = (
+        cmd_long - prev_long
+    ) / dt
+
+    # ---------------------------------------------------------
+    # 3. Calculate the rate of change of commanded curvature.
+    # ---------------------------------------------------------
+
+    # Curvature = lateral acceleration / speed^2.
+    #
+    # Use a minimum speed of 3 m/s to avoid numerical instability.
+    safe_speed = speed.clamp_min(3.0)
+
+    kappa_dot = (
+        cmd_lat - prev_lat
+    ) / (
+        safe_speed.square() * dt
+    )
+
+    # ---------------------------------------------------------
+    # 4. Calculate the weighted smoothness penalty.
+    # ---------------------------------------------------------
+
+    cost = (
+        0.15 * j_lat.square()
+        + 0.05 * j_long.square()
+        + 20.0 * kappa_dot.square()
+    )
+
+    return cost
+

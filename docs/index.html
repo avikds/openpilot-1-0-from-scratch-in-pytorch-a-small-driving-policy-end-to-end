@@ -227,7 +227,7 @@
               
             </div>
           
-            <div class="part-reveal" style="opacity: 0.6">
+            <div class="part-reveal" style="opacity: 1">
               <h3 class="part-title">Part 4: Post-training and Distillation</h3>
               <p class="part-description">Fine-tune the driving policy with reinforcement learning in the simulator, then distill it into the small model. The reward compares the car&#39;s lateral and longitudinal accelerations with a reference forecast made 0.6 seconds earlier, r = max(0, 3 - e_lat - e_long); the policy loss adds the smoothness penalty 0.15 j_lat^2 + 0.05 j_long^2 + 20 kappa_dot^2; the encoder stays frozen and only the action head is updated, with TD3. The small model is trained with the labels and the large model&#39;s predictions, L_GT + L_KD, then aligned once more on cached simulation windows with L_KD + ||dW||^2. These formulas and constants are the model card&#39;s, and its post-training algorithm is a TD3 variant whose changes are not published. In openpilot the reference forecast comes from a learned world model; here it comes from the simulator&#39;s expert driver. The TD3 details, the distillation loss and every size are this project&#39;s own.</p>
               
